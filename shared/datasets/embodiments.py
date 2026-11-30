@@ -41,8 +41,7 @@ refuses at init, so check_joints() refuses such a job at submit instead; it also
 (#GRIPPER_FRAME_XYZ_PARTS), which the recipe trains in the gripper frame too, when the state lacks the position and
 rotation that frame is read from. Whatever the switch, any `action` registration allows (#MAX_DIMS) trains: a body
 wider than the base's action head trains at #MAX_DIMS with the values past the base's as their own weights
-(the base's width read from its checkpoint), once the training service's dream pin carries that extension; until
-then check_action_width() holds the action to #PIN_ACTION_DIM at submit. The state has no such extension:
+(the base's width read from its checkpoint; dream `docs/FAAS_ACTION_EXTENSION.md`). The state has no such extension:
 a body registers a state that trains up to #MAX_DIMS values, but a job trains only one the base reads
 (#BASE_STATE_DIM), which check_state_width() holds at submit. Both caps count only what trains (trains()): a part
 marked `not_trained` stays in the data, so either vector may be wider.
@@ -86,11 +85,6 @@ MAX_DIMS: int = 128
 ## The widest state a job trains: the base model's state input (`max_state_dim` of the base models), which has
 ## no extension; check_state_width().
 BASE_STATE_DIM: int = 64
-
-## The widest action a job trains until the training service's dream pin carries the action extension: the base's
-## action head. The current pin has none, so a wider job fails at the shape preflight on the GPU node;
-## check_action_width(). The pin bump that carries the extension removes both.
-PIN_ACTION_DIM: int = 34
 
 ## The three keys a config must have.
 CONFIG_KEYS: tuple[str, ...] = ("state", "action", "video")
@@ -585,25 +579,6 @@ def check_state_width(body: Embodiment) -> None:
         raise EmbodimentInvalidError(
             f"{width_line('state', trains(body, 'state'), BASE_STATE_DIM)} Register the robot again "
             "with them marked, and upload the dataset again."
-        )
-
-
-def check_action_width(body: Embodiment) -> None:
-    """Refuses a body whose action trains more values than the training service's dream pin can (#PIN_ACTION_DIM).
-
-    A wider action trains with dream's action extension, which the pin lacks,
-    so such a job would fail at the shape preflight on the GPU node. Only what trains counts (trains()). The data
-    service runs it on every job.
-
-    @param body The parsed body (parse()), whose widths the line names.
-    @throws EmbodimentInvalidError Naming the trained count, the dataset's width and the cap.
-    """
-    trained = trains(body, "action")
-    if trained > PIN_ACTION_DIM:
-        raise EmbodimentInvalidError(
-            f"The action trains {trained} values (the dataset has {body.action_dim}); fine-tuning trains at most "
-            f"{PIN_ACTION_DIM} for now. Mark the parts the policy need not drive (a torso, a head, a base) as not "
-            "trained; they stay in the data."
         )
 
 
