@@ -211,20 +211,30 @@ class ArmModel:
     ) -> dict[str, dict[str, npt.NDArray[np.float64]]]:
         """Solves tool pose paths to joints with dream's chunk IK, both arms in one call, as the client does.
 
-        @param targets Per side, `[ticks, 4, 4]` tool poses in that arm's base frame; every side of #sides, same
-            length.
+        @param targets Per side, `[ticks, 4, 4]` tool poses in that arm's base frame, every path the same length;
+            a side of #sides left out (a one-arm SO-101, `robots.single_arm`) is solved holding its rest pose and
+            left out of the answer.
         @param start Per side, the joints the path starts from, `[width]`.
-        @return Per side, `{"q": [ticks, width], "pos_miss": [ticks] m, "ang_miss": [ticks] rad}`: the commanded joints
-            (inside the margined limits and under the arm's speed caps) and how far their tool pose is from the target.
+        @return Per side asked, `{"q": [ticks, width], "pos_miss": [ticks] m, "ang_miss": [ticks] rad}`: the commanded
+            joints (inside the margined limits and under the arm's speed caps) and how far their tool pose is from
+            the target.
         """
-        result = self._ik.solve(
-            np.stack([targets[side] for side in self.sides]),
-            np.stack([np.asarray(start[side], dtype=np.float64) for side in self.sides]),
-        )
+        ticks = len(next(iter(targets.values())))
+        paths, starts = [], []
+        for side in self.sides:
+            if side in targets:
+                paths.append(targets[side])
+                starts.append(np.asarray(start[side], dtype=np.float64))
+            else:  # the arm the robot does not have holds its rest pose
+                rest = self.rests[side]
+                paths.append(np.repeat(self.tool(rest, side)[None], ticks, axis=0))
+                starts.append(rest)
+        result = self._ik.solve(np.stack(paths), np.stack(starts))
         q = np.asarray(result.q, dtype=np.float64)
         return {
             side: {"q": q[i], "pos_miss": result.pos_miss[i], "ang_miss": result.ang_miss[i]}
             for i, side in enumerate(self.sides)
+            if side in targets
         }
 
     def warm_solve(self, ticks: int) -> float:

@@ -135,6 +135,49 @@ def test_finish_waits_for_every_joint_to_go_end_to_end(tmp_path: pathlib.Path) -
     calibration.finish(tmp_path, "left_A", lambda: NOW)
 
 
+def test_a_gripper_not_opened_all_the_way_is_written_with_a_note(tmp_path: pathlib.Path) -> None:
+    """The gripper's bar fills only at an SO-101's own travel; one moved less still finishes, and the result says the
+    jaws now open only that far."""
+    hand = Hand("left")
+    calibration = so101_calibration.ArmCalibration("left", "/dev/ttyACM0", hand.bus, hand.ranges)
+    calibration.set_middle()
+    hand.sweep(calibration)
+    gripper = {p.name: p for p in calibration.progress()}["gripper"]
+    assert gripper.done and gripper.target_deg == so101_calibration.GRIPPER_SPAN_DEG
+    assert calibration.finish(tmp_path, "left_full", lambda: NOW).notes == ()
+
+    hand = Hand("left")
+    calibration = so101_calibration.ArmCalibration("left", "/dev/ttyACM0", hand.bus, hand.ranges)
+    calibration.set_middle()
+    for name, ends in hand.ranges.items():
+        for end in (ends.low, ends.high, hand.middle[name]):
+            hand.put(name, end)
+            calibration.poll()
+    for end in (GRIP_CLOSED + round(ticks(84.0)), GRIP_CLOSED):  # two thirds of the way open, as a hurried hand does
+        hand.put("gripper", end)
+        calibration.poll()
+    progress = {p.name: p for p in calibration.progress()}
+    assert not progress["gripper"].done and all(p.done for name, p in progress.items() if name != "gripper")
+    result = calibration.finish(tmp_path, "left_short", lambda: NOW)
+    assert len(result.notes) == 1 and "the gripper was moved 84 degrees" in result.notes[0]
+    assert "calibrate this arm again" in result.notes[0]
+    held = hand.bus.held()["gripper"]
+    assert held.range_max - held.range_min == round(ticks(84.0))
+
+    hand = Hand("left")
+    calibration = so101_calibration.ArmCalibration("left", "/dev/ttyACM0", hand.bus, hand.ranges)
+    calibration.set_middle()
+    for name, ends in hand.ranges.items():
+        for end in (ends.low, ends.high, hand.middle[name]):
+            hand.put(name, end)
+            calibration.poll()
+    for end in (GRIP_CLOSED + round(ticks(20.0)), GRIP_CLOSED):  # barely moved: still refused
+        hand.put("gripper", end)
+        calibration.poll()
+    with pytest.raises(ValueError, match="move gripper all the way"):
+        calibration.finish(tmp_path, "left_barely", lambda: NOW)
+
+
 def test_a_middle_pose_far_off_is_set_again(tmp_path: pathlib.Path) -> None:
     hand = Hand("left")
     hand.middle["shoulder_lift"] = so101_calibration.HALF_TURN_TICK + ticks(40.0)

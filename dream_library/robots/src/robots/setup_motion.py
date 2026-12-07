@@ -442,7 +442,8 @@ class Motion:
         for side, arm in self._arms.items():
             alarm = arm.alarm()
             if alarm is not None:
-                self._record("alarm", side, "its motors stay within their guard", Finding("fail", alarm, "alarm"))
+                cause = "lost_contact" if setup_checks.LOST_CONTACT_FAULT in alarm else "alarm"
+                self._record("alarm", side, "its motors stay within their guard", Finding("fail", alarm, cause))
         joints = {side: self._read(side).joints for side in self._commanded}
         far = {side: np.abs(q - self._commanded[side].positions_rad) > WATCHDOG_RAD for side, q in joints.items()}
         self._straying = {side for side, mask in far.items() if mask.any()}
@@ -597,7 +598,7 @@ class Motion:
         """Both arms through #SWEEP_MOVES from home, each solved with dream's IK and judged by how the tool moved; then
         a note per arm on how its lifting joints followed up against down (#robots.setup_checks.tracking_advice)."""
         sides = list(self._arms)
-        home_pose = {side: self._model.tool(self._home[side], side) for side in self._model.sides}
+        home_pose = {side: self._model.tool(self._home[side], side) for side in self._home}
         grips = {side: _clip01(self._read(side).gripper) for side in sides}
         rise = {side: self._model.rise(self._home[side], side) for side in sides}
         # Per side and lifting joint, how far short of where it was sent it held in each move that turned it up, and
@@ -674,7 +675,7 @@ class Motion:
                 side: np.stack([setup_model.pose_offset(pose, shift * scale * s, turn * scale * s) for s in shares])
                 for side, pose in home_pose.items()
             }
-            solved = self._model.solve(targets, {side: self._home[side] for side in self._model.sides})
+            solved = self._model.solve(targets, {side: self._home[side] for side in self._home})
             held = slice(out, out + hold)
             fits = True
             for side in self._arms:

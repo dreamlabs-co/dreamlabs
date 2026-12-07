@@ -72,6 +72,7 @@ from robots import (
     kinematics,
     rollouts,
     run,
+    single_arm,
     startup_failure,
     types,
 )
@@ -339,6 +340,9 @@ class StationController:
             arms: dict[str, followers.Arm] = {}
             try:
                 for name, arm_cfg in (("left", cfg.follower_l), ("right", cfg.follower_r)):
+                    if single_arm.is_standin(cfg, name):
+                        arms[name] = single_arm.parked_arm(name, arm_cfg.home)
+                        continue
                     arms[name] = open_arm(arm_cfg, name)
             except BaseException as exc:
                 # The one that opened is switched off: closed, it would hold under power with nothing driving it.
@@ -1115,7 +1119,8 @@ async def serve(
         start (`robots.startup_failure`) from a failure after it.
     @throws ConfigError The config is not what dream and the serve accept, i2rt is missing, or the config has a
         `live` section and the credentials have no key, the platform is `http://` off the box, or websockets is
-        not installed.
+        not installed, or the config names one arm and the platform does not offer one arm
+        (`robots.single_arm.check_offered`).
     @throws CameraError A camera of the config cannot be opened.
     """
     account = credentials.load()
@@ -1124,6 +1129,8 @@ async def serve(
             f"the live section needs the api key, and neither the environment nor {account.path} sets "
             f"DREAM_API_KEY; the Setup API page on {account.platform_url} gives the lines that write that file"
         )
+    # A one-arm file runs only where the platform offers one arm (PLATFORM_SO101_ONE_ARM), before an arm opens.
+    single_arm.check_offered(cfg, account.platform_url)
 
     event_loop = asyncio.get_running_loop()
     stop = asyncio.Event()

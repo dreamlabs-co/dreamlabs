@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from robots import bodies, config, followers, types
+from robots import bodies, config, followers, single_arm, types
 
 ## Seconds the default move takes.
 HOME_DURATION_S: float = 3.0
@@ -174,10 +174,7 @@ def main(
     @throws ConfigError The body's driver is not installed (i2rt for a YAM, python-can for a Makers or Metal arm).
     """
     open_arm = bodies.for_config(cfg).open_arm if build_arm is None else build_arm
-    arms: dict[str, followers.Arm] = {
-        "left": open_arm(cfg.follower_l, "left"),
-        "right": open_arm(cfg.follower_r, "right"),
-    }
+    arms: dict[str, followers.Arm] = dict(single_arm.open_arms(cfg, open_arm))
     return 0 if return_to_home(arms, duration_s=duration_s) else 1
 
 

@@ -53,7 +53,8 @@ def classes(path: pathlib.Path) -> dict[str, Any]:
     """The classes a Python file defines at its top level, read without running it.
 
     @param path An absolute path of a `.py` file.
-    @return `{"file", "classes"}`: the file, and its classes' names in the file's order.
+    @return `{"file", "classes"}`: the file, and its classes' names in the file's order. A name that starts with `_`
+        is left out: by Python's convention it is the file's own helper, not a class the config names.
     @throws ValueError The path is not a `.py` file this user can read, or it does not parse as Python.
     """
     if not path.is_absolute() or path.suffix != ".py" or not path.is_file():
@@ -64,4 +65,5 @@ def classes(path: pathlib.Path) -> dict[str, Any]:
         raise ValueError(f"cannot read {path}: {exc.strerror}") from exc
     except SyntaxError as exc:
         raise ValueError(f"{path} is not valid Python: line {exc.lineno}: {exc.msg}") from exc
-    return {"file": str(path), "classes": [node.name for node in tree.body if isinstance(node, ast.ClassDef)]}
+    names = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+    return {"file": str(path), "classes": [name for name in names if not name.startswith("_")]}

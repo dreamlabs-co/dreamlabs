@@ -30,6 +30,12 @@ default) solves all its rows at once with velocity and acceleration costs, conti
 the takeover row, and `tick` solves the chunk one row at a time (#SOLVES). With head `joint`, which a model trained on
 YAM arms may not run (its joint answer is another robot's joints, not run on this arm, for safety), a beta robot's
 joint head is converted the same way, and a Metal or Makers model's joint chunks are kept. See #ClientIK.
+
+One arm: a body whose embodiment's `state` names the parts of one side only (`right_*` or `left_*`) is a one-arm
+robot (#body_sides). The client then solves that arm alone, on a one-side copy of dream's arm spec (#one_side), sends
+that side's state and tool pose and nothing for the other, reads only that side's answer, and sends a model trained
+on YAM arms its scene camera and that side's wrist camera, not the other wrist (#camera_slots). That is the one-arm
+request the serve answers on a checkpoint trained for it (robots #700): nothing is stood in for the missing arm.
 """
 
 import logging
@@ -87,6 +93,14 @@ QUIET_LOGS = ("jaxls", "pyroki")
 
 ## Per side of the arm: the chunk key its joints are returned under, and the observation key of its measured joints.
 SIDES = {"right": ("q_r_chunk", "state.right_arm"), "left": ("q_l_chunk", "state.left_arm")}
+
+## Per side, the wrist camera role a model trained on YAM arms reads it under (`shared.datasets.embodiments`).
+WRIST_ROLE = {"right": "wrist_r", "left": "wrist_l"}
+
+## The arms a one-arm body may run on (#body_sides): only the SO-101 for now, the one arm a one-arm request has been
+## run on (robots #700's end-to-end run and the station tests). Another arm is added here once a one-arm run of it is
+## checked, with a test; the code below is the same for every arm in dream's IK.
+ONE_ARM_ARMS: tuple[str, ...] = ("so101_faas",)
 
 ## Per chunk key, the observation key of the measured joints the seam join anchors on (`SeamSmoother`).
 POSE_KEYS = dict(SIDES.values())
@@ -170,6 +184,15 @@ class ClientIK:
         # dream's name for the arm: one it ships, or the one an arm file is registered under.
         arm = config["arm"] if config["arm"] in ARMS else arm_file.register(config["arm"])
         spec = EMBODIMENTS[arm]
+        sides = body_sides(embodiment, spec.sides)
+        if sides != spec.sides:
+            if arm not in ONE_ARM_ARMS:
+                raise DreamConfigError(
+                    f"config key 'embodiment' names one arm ({sides[0]}), and one arm runs on {list(ONE_ARM_ARMS)} "
+                    f"only for now, not {config['arm']!r}: name both arms' parts in the embodiment"
+                )
+            arm = one_side(arm, sides[0])
+            spec = EMBODIMENTS[arm]
         ## Per side, the joint slots of a model trained on YAM arms, sent as zeros (#observe), which also makes
         ## `dream.client` name the robot `other_embodiment`; None for any other model, and on a YAM.
         trained_on_yam = model.embodiment == embodiments.YAM_BODY
@@ -182,7 +205,7 @@ class ClientIK:
                 "names the cameras the client sends in the model's slots: pass `embodiment`"
             )
         if roles is not None and model.cameras is not None:
-            self.cameras = camera_slots(roles, tuple(model.cameras), model.id)
+            self.cameras = camera_slots(roles, tuple(model.cameras), model.id, spec.sides)
         ## Per side, the map between the loop's units and the checkpoint's (#_Wire).
         self.wires = {
             side: _Wire(
@@ -635,14 +658,25 @@ class _Wire:
 _EEF_PARTS = (("eef_xyz", 3), ("eef_rot6", 6), ("grip", 1))
 
 
-def camera_slots(roles: tuple[str, ...], model_roles: tuple[str, ...], checkpoint: str) -> dict[str, str]:
+def camera_slots(
+    roles: tuple[str, ...],
+    model_roles: tuple[str, ...],
+    checkpoint: str,
+    sides: tuple[str, ...] = ("right", "left"),
+) -> dict[str, str]:
     """Which of the model's camera roles each of the body's cameras fills, by slot.
+
+    A one-arm body (#body_sides) fills the model's roles less the wrist camera of the arm it does not have: the
+    serve reads such a request with that wrist left out (robots #700).
 
     @param roles The body's camera roles.
     @param model_roles The camera roles the model reads.
     @param checkpoint The model, for the message.
+    @param sides The arms the body has.
     @return Per body role, the model's role.
     """
+    absent = {WRIST_ROLE[side] for side in WRIST_ROLE if side not in sides}
+    model_roles = tuple(role for role in model_roles if role not in absent)
     wrists = embodiments.WRIST_ROLES
     scene = [role for role in roles if role not in wrists]
     model_scene = [role for role in model_roles if role not in wrists]
@@ -659,6 +693,54 @@ def camera_slots(roles: tuple[str, ...], model_roles: tuple[str, ...], checkpoin
             f"{missing}, extra {extra}. Name the body's cameras after those roles"
         )
     return slots
+
+
+def body_sides(embodiment: Any, sides: tuple[str, ...]) -> tuple[str, ...]:
+    """The arms the body has: the one side its embodiment's `state` names parts of, else every side of the arm spec.
+
+    A body is a one-arm robot when its `state` names parts of exactly one of `sides` (`right_arm`, `right_grip`, ...)
+    and none of the others; a body whose state names both, or neither (a body with no embodiment, a shape spec), has
+    every side, as before.
+
+    @param embodiment The `embodiment` config key, or None.
+    @param sides The arm spec's sides, in its order.
+    @return `sides`, or a one-side tuple of it.
+    """
+    state = embodiment.get("state") if isinstance(embodiment, dict) else None
+    if not isinstance(state, dict):
+        return sides
+    named = tuple(side for side in sides if any(str(part).startswith(f"{side}_") for part in state))
+    return named if len(named) == 1 else sides
+
+
+def one_side(arm: str, side: str) -> str:
+    """The name of a one-side copy of dream's arm spec `arm`, registered in `dream_ik.specs.EMBODIMENTS` once.
+
+    The copy keeps the arm's chain, tool and limits for `side` and drops the other side: its arm, obstacles and base
+    position. `dream_ik.solver.ChunkIK` then solves that arm alone, as it does a single-arm zero-shot robot.
+
+    @param arm A key of `EMBODIMENTS` with `side` among its sides.
+    @param side `right` or `left`.
+    @return The copy's key, `<arm>#<side>`.
+    @throws DreamConfigError The arm has no such side.
+    """
+    from dream_ik.specs import EMBODIMENTS
+
+    name = f"{arm}#{side}"
+    if name in EMBODIMENTS:
+        return name
+    spec = EMBODIMENTS[arm]
+    if side not in spec.sides:
+        raise DreamConfigError(f"the arm {arm!r} has the sides {list(spec.sides)}, not {side!r}")
+    EMBODIMENTS[name] = spec.model_copy(
+        update={
+            "arm": spec.side_arm(side),
+            "sides": (side,),
+            "obstacles": {side: spec.obstacles.get(side, ())},
+            "side_base": None,
+        }
+    )
+    return name
 
 
 def _video_roles(embodiment: Any) -> tuple[str, ...] | None:

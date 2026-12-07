@@ -39,7 +39,7 @@ import dream
 import numpy as np
 import numpy.typing as npt
 
-from robots import adapter, bodies, cameras, config, control, errors, followers, home, kinematics, rollouts
+from robots import adapter, bodies, cameras, config, control, errors, followers, home, kinematics, rollouts, single_arm
 
 ## The model a YAM station runs unless a run names another: `robots.bodies.YAM_CHECKPOINT`, which says why.
 DEFAULT_CHECKPOINT = bodies.YAM_CHECKPOINT
@@ -121,10 +121,14 @@ async def main(
     @throws CameraError A camera never published or its thread died.
     @throws ConfigError The config has no `task` and none was given with `--task`; a one-shot run has no page to type
         one on.
+    @throws ConfigError The config names one arm and the platform does not offer one arm
+        (`robots.single_arm.check_offered`).
     """
     if not config.task:
         raise errors.ConfigError("no task prompt: set 'task' in the config or pass --task")
     dream_config = policy_config(config, checkpoint)
+    # A one-arm file runs only where the platform offers one arm (PLATFORM_SO101_ONE_ARM), before anything opens.
+    single_arm.check_offered(config)
     if "checkpoint" not in dream_config:
         raise errors.ConfigError(
             f"no checkpoint: a {config.body} body has no default model; pass --checkpoint, or set 'checkpoint' in "
@@ -165,6 +169,9 @@ async def main(
         # The arms last, so a camera or a model that fails to set up never moves one.
         open_arm = body.open_arm_read_only if dry_run and body.open_arm_read_only is not None else body.open_arm
         for name, arm_cfg in (("left", config.follower_l), ("right", config.follower_r)):
+            if single_arm.is_standin(config, name):
+                arms[name] = single_arm.parked_arm(name, arm_cfg.home)
+                continue
             arm = open_arm(arm_cfg, name)
             arms[name] = followers.FollowerArm(name, DryRun(arm), home_rad=arm.home_rad) if dry_run else arm
         if not dry_run and not await asyncio.to_thread(home.return_to_home, arms, duration_s=home_duration_s):
@@ -353,7 +360,7 @@ def loop_settings(app: config.AppConfig) -> dict[str, Any]:
         and the wire of the config's #robots.bodies.Body.
     """
     return {
-        "wire": bodies.for_config(app).wire(),
+        "wire": single_arm.wire_for(app, bodies.for_config(app).wire()),
         "control_hz": app.control_hz,
         "action_horizon": app.action_horizon,
         "action_timeout_s": app.action_timeout_s,
@@ -439,7 +446,8 @@ def policy_config(app: config.AppConfig, checkpoint: str | None = None, *, sys0:
         default, and the YAM's own `robots.adapter.YAM_EMBODIMENT` on `joint`), `{embodiment, action_hz,
         sync_above_ms, ik}` (with `checkpoint` first when there is one) on a Makers or Metal arm, the `ik` head the
         config's `action_space`; that head is logged; plus `obs_window` and `obs_fps` when they are not the defaults.
-    @throws ConfigError A camera name is not one of the body's camera roles, a body other than the YAM would run
+    @throws ConfigError A camera name is not one of the body's camera roles, a one-arm station's cameras are not its
+        arm's wrist and the fixed camera (`robots.single_arm.check_cameras`), a body other than the YAM would run
         a model that answers in joints (#refuse_joint_space), or the model is a fine-tune of another embodiment than
         the one the config names, or `action_space` is `joint` and the model is not a fine-tune of that embodiment
         (`robots.bodies.check_model`), or an arm's home lists another count of joints than the wire's model of
@@ -449,9 +457,12 @@ def policy_config(app: config.AppConfig, checkpoint: str | None = None, *, sys0:
     refuse_joint_space(body)
     # A YAM's EEF head reads and answers each hand's pose beside the joints; its joint head, the YAM's own parts.
     wire = adapter.YAM_POSE_WIRE if body is bodies.YAM and app.action_space == "eef" else body.wire()
+    # A one-arm station sends one arm: its embodiment names that arm's parts alone (robots.single_arm.OneArmWire).
+    wire = single_arm.wire_for(app, wire)
     # The loop binds the wire to its arms once they are home (control.ControlLoop); a home the wire cannot take is
     # refused here instead, before an arm opens or moves.
     wire.for_arms({"left": len(app.follower_l.home), "right": len(app.follower_r.home)})
+    single_arm.check_cameras(app, tuple(wire.camera_roles))
     names = [camera.name for camera in app.cameras]
     not_roles = [name for name in names if name not in wire.camera_roles]
     if not_roles:

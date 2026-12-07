@@ -44,6 +44,16 @@ def test_a_files_classes_are_read_in_its_order_without_running_it(tmp_path: path
     assert setup_files.classes(driver) == {"file": str(driver), "classes": ["Arm", "ReadOnlyArm"]}
 
 
+def test_a_files_private_classes_are_left_out(tmp_path: pathlib.Path) -> None:
+    """A class named with a leading `_` is the file's own helper (such as a `_Bus` or `_Gripper`), never the arm's
+    class: the setup page's driver step lists only the others."""
+    driver = tmp_path / "my_robot.py"
+    driver.write_text(
+        "class _Bus:\n    pass\n\n\nclass Arm:\n    pass\n\n\nclass __Gripper:\n    pass\n", encoding="utf-8"
+    )
+    assert setup_files.classes(driver) == {"file": str(driver), "classes": ["Arm"]}
+
+
 @pytest.mark.parametrize(
     ("make", "message"),
     [

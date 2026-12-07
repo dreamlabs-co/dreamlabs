@@ -286,6 +286,15 @@
       <p class="note" id="robotNote"></p>
       <div id="so101" class="hidden" style="margin-top:14px">
         <p class="note">The wizard calibrates your SO-101's arms on step 1, after it finds them. Nothing to do here.</p>
+        <div id="so101Arms" class="hidden">
+          <h3 class="q">How many arms?</h3>
+          <p class="banner">Dream-1 is built for a two-arm robot with three cameras: a wrist camera on each arm and one over the table. That is the supported setup, and the one it performs on. One arm runs too, sent to the model as one arm, with two cameras: its wrist camera and a 1280x720 camera centred over the table. Expect lower performance than two arms, with reaching and grasping hit and miss.</p>
+          <div class="choices">
+            <button class="choice" data-side="" id="so101Two"><b>Two arms <span class="pill good">Supported</span></b><span>A left and a right SO-101, a wrist camera on each, and a camera over the table.</span></button>
+            <button class="choice" data-side="left" id="so101Left"><b>One arm, mounted on the left <span class="pill warn">Limited</span></b><span>Needs two cameras: this arm's wrist camera and a camera over the table.</span></button>
+            <button class="choice" data-side="right" id="so101Right"><b>One arm, mounted on the right <span class="pill warn">Limited</span></b><span>Needs two cameras: this arm's wrist camera and a camera over the table.</span></button>
+          </div>
+        </div>
         <details id="so101Own"><summary>I recorded data with LeRobot calibration files of my own</summary>
           <p class="note">Tick the files you recorded your data with (lerobot-calibrate writes one per arm). An arm whose motors hold one of them keeps it and is not calibrated again, so your data and your arm mean the same poses.</p>
           <div class="devices" id="so101Files"></div>

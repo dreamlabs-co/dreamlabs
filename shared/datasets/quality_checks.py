@@ -12,6 +12,8 @@ In the tables (#Tables, one per session, fed each episode's parquet):
   a finding
 - values above #MAX_ABS, a step between two frames above #MAX_JUMP (at #REFERENCE_FPS), a first action further than
   #MAX_START_GAP from the first state
+- an arm whose actions the states do not follow at any delay up to #FOLLOW_LAG_S (#FOLLOW_SHARE): actions from
+  another episode, backwards, late or on the other arm
 - two episodes with exactly the same actions
 - a `<side>_grip` part outside 0 to 1 and a `<side>_eef_rot6` part that is not two unit vectors at right angles
 
@@ -48,6 +50,16 @@ REFERENCE_FPS: float = 30.0
 
 ## The largest sensible distance from an episode's first state to its first action.
 MAX_START_GAP: float = 0.5
+
+## How far an episode's actions may stray from the states they lead to, as a share of how far each value moves in
+## the episode: the median over a part's moving values of the mean distance from each action to the state
+## #FOLLOW_LAG_S or less later, at the delay that fits best. Real recordings, leader-follower teleoperation included,
+## stay under 0.035; an episode's actions reversed, taken from another episode, a second late or on the other arm
+## land above 0.06.
+FOLLOW_SHARE: float = 0.05
+
+## The longest delay, in seconds, from an action to the state it leads to that #FOLLOW_SHARE allows for.
+FOLLOW_LAG_S: float = 0.5
 
 ## The fewest episodes a dataset should hold.
 MIN_EPISODES: int = 10
@@ -246,6 +258,45 @@ def part_problems(values: np.ndarray, spans: dict[str, tuple[int, int]]) -> list
     return problems
 
 
+def unfollowed_part(
+    action: np.ndarray, state: np.ndarray, spans: dict[str, dict[str, tuple[int, int]]], lag: int
+) -> tuple[float, str] | None:
+    """The part whose actions the episode's states follow least, when they do not follow them.
+
+    Only a part both vectors name, of the same width and more than one value wide, is compared, on the values that
+    move in the state by #IDLE_BELOW or more and change in the action at all: a gripper commanded open or shut while
+    its reading moves smoothly, an arm the episode does not use, or an action value that never changes (a line of its
+    own) is not a finding here.
+
+    @param action The episode's actions, (frames, width), every value finite.
+    @param state Its states, frame for frame, every value finite.
+    @param spans Each of #VECTORS to its parts' `[start, end)` spans.
+    @param lag The longest delay from an action to its state, in frames.
+    @return The share (#FOLLOW_SHARE) and name of the part that strays furthest when it strays further than
+        #FOLLOW_SHARE at every delay up to `lag`; None when every part follows.
+    """
+    worst: tuple[float, str] | None = None
+    state_spans = spans.get("observation.state", {})
+    for part, (start, end) in spans.get("action", {}).items():
+        if end - start < 2 or end > action.shape[1] or part not in state_spans:
+            continue
+        low, high = state_spans[part]
+        if high - low != end - start or high > state.shape[1]:
+            continue
+        reach = state[:, low:high].max(axis=0) - state[:, low:high].min(axis=0)
+        moving = (reach >= IDLE_BELOW) & (action[:, start:end].max(axis=0) > action[:, start:end].min(axis=0))
+        if not moving.any():
+            continue
+        commands, readings, reach = action[:, start:end][:, moving], state[:, low:high][:, moving], reach[moving]
+        share = min(
+            float(np.median(np.abs(commands[: len(commands) - delay] - readings[delay:]).mean(axis=0) / reach))
+            for delay in range(min(lag, len(readings) - 2) + 1)
+        )
+        if share > FOLLOW_SHARE and (worst is None or share > worst[0]):
+            worst = (share, part)
+    return worst
+
+
 class Tables:
     """One session's episode tables, read one at a time, and the warnings they add up to.
 
@@ -261,6 +312,7 @@ class Tables:
         """
         self.episodes = 0
         self._max_jump = MAX_JUMP * REFERENCE_FPS / fps
+        self._lag = int(FOLLOW_LAG_S * fps)
         self._spans = spans
         self._still: dict[str, list[int]] = {name: [] for name in VECTORS}
         self._large: dict[str, list[int]] = {name: [] for name in VECTORS}
@@ -274,6 +326,9 @@ class Tables:
         self._parts: dict[str, list[int]] = collections.defaultdict(list)
         self._apart: list[int] = []
         self._gap = 0.0
+        self._unfollowed: list[int] = []
+        ## The part that strays furthest from the states: its share, name and episode.
+        self._stray: tuple[float, str, int] = (0.0, "", 0)
         self._by_hash: dict[bytes, list[int]] = {}
 
     def add_parquet(self, episode: int, data: bytes) -> None:
@@ -344,6 +399,27 @@ class Tables:
             if distance > MAX_START_GAP:
                 self._apart.append(episode)
                 self._gap = max(self._gap, distance)
+        self._follow(episode, vectors.get("action"), vectors.get("observation.state"))
+
+    def _follow(self, episode: int, action: np.ndarray | None, state: np.ndarray | None) -> None:
+        """Notes an episode whose actions its states do not follow (unfollowed_part()), on the frames where both
+        vectors are finite.
+
+        @param episode The episode's number.
+        @param action Its actions, or None when they could not be read.
+        @param state Its states, or None.
+        """
+        if action is None or state is None or len(action) != len(state):
+            return
+        both = np.isfinite(action).all(axis=1) & np.isfinite(state).all(axis=1)
+        if both.sum() < 2:
+            return
+        found = unfollowed_part(action[both], state[both], self._spans, self._lag)
+        if found is None:
+            return
+        self._unfollowed.append(episode)
+        if found[0] > self._stray[0]:
+            self._stray = (found[0], found[1], episode)
 
     def lines(self) -> list[str]:
         """The warnings of the episodes read.
@@ -387,6 +463,14 @@ class Tables:
             lines.append(
                 f"the first action is up to {number(self._gap)} from the first state in {named(self._apart)}, more "
                 f"than {number(MAX_START_GAP)}: the two vectors may be in different units or orders."
+            )
+        if self._unfollowed:
+            share, part, episode = self._stray
+            lines.append(
+                f"the actions do not follow the states in {named(self._unfollowed)}: {quoted(part)} strays by up to "
+                f"{number(share * 100)}% of how far it moves (episode {episode}), more than "
+                f"{number(FOLLOW_SHARE * 100)}% at any delay up to {number(FOLLOW_LAG_S)} s; the actions may come "
+                "from another episode, run backwards or late, or belong to another part."
             )
         for problem, where in self._parts.items():
             lines.append(f"{problem}, in {named(where)}.")

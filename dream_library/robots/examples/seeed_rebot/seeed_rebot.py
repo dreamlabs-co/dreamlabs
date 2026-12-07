@@ -1,5 +1,5 @@
 """The Seeed reBot B601-DM as a robot of your own (`body: custom`, seeed_rebot.yaml beside this file), on Seeed's
-LeRobot driver (`pip install lerobot-robot-seeed-b601`).
+LeRobot driver (`pip install "dreamlabs[rebot]"`, Python 3.12 or newer, in the dream environment).
 
 The calls follow the driver Dream Labs runs its own reBot on: motor degrees in, logical degrees out (send_action
 divides by joint_directions), the jaw mapped through its measured travel.

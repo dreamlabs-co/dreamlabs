@@ -181,12 +181,13 @@ def test_the_old_extras_still_resolve_and_add_nothing() -> None:
     """Every instruction written so far says `pip install "dream[hardware,ui]"`; that must keep working, and it
     installs exactly what the base list already carries (`ui` named the station page, which is gone, and stays
     as an empty name). The client's `record` extra is an empty name here too, its websockets being in the base list.
-    The one extra that adds something is the robots package's `so101`, the same list."""
+    The extras that add something are the robots package's `so101` and `rebot`, the same lists."""
     extras = umbrella()["optional-dependencies"]
     robots_extras = load(HERE / "robots" / "pyproject.toml")["project"]["optional-dependencies"]
     client_extras = load(HERE / "dream_client" / "pyproject.toml")["project"]["optional-dependencies"]
-    assert set(extras) == {"hardware", "ui", "live", "record", "so101"}
+    assert set(extras) == {"hardware", "ui", "live", "record", "so101", "rebot"}
     assert extras.pop("so101") == robots_extras["so101"]
+    assert extras.pop("rebot") == robots_extras["rebot"]
     assert all(names == [] for names in extras.values()), f"an extra that adds something again: {extras}"
     carried = umbrella_floors()
     for spec in client_extras["record"]:

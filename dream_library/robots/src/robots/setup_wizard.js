@@ -19,11 +19,17 @@ const setKids = (node, key, kids) => {
   node.dataset.drawn = key;
   node.replaceChildren(...kids());
 };
-const SIDES = ["left", "right"];
+// The arms the robot picked has: both, or the one side of a one-arm SO-101 (the pick's reply `sides`).
+let SIDES = ["left", "right"];
+const ALL_SIDES = ["left", "right"];
+// The camera roles the page asks for, and the ones Save needs: the pick reply's, else every role of the robot.
+const camRoles = () => (S.camRoles && S.camRoles.length ? S.camRoles : S.robot.roles);
+const requiredRoles = () => (S.requiredRoles && S.requiredRoles.length ? S.requiredRoles : S.robot.roles);
+const shownRoles = () => camRoles().filter((role) => requiredRoles().includes(role) || (S.cams[role] && S.cams[role].value));
 
 const S = {
   state: null, step: 0, pick: null, robot: null, labels: null, prefill: null, scan: null, ticked: new Set(), opened: false,
-  cams: {}, shots: [], dataset: null, status: null,
+  cams: {}, shots: [], dataset: null, status: null, side: "", camRoles: [], requiredRoles: [],
   so101Files: [], urdf: null, homeBusy: false, embodiments: null, finished: false, missedPolls: 0, gone: false,
   reach: false, reachSpan: {}, way: "wizard",
 };
@@ -115,6 +121,9 @@ function renderRobots() {
   $("newBox").textContent = reuses
     ? `Your account already has ${reuses.name}, named after this arm, so Continue reuses it instead of registering a new one. You upload your robot's recorded data under it for a fine-tune.`
     : "Continue registers the embodiment on your account, named after your arm, with your arm's joints and the three cameras Dream Labs' base models read: one that sees the whole scene and one on each wrist. You give each camera its role in the camera step. You upload your robot's recorded data under it for a fine-tune.";
+  // Only where the platform offers one arm (`one_arm`, PLATFORM_SO101_ONE_ARM).
+  $("so101Arms").classList.toggle("hidden", self || S.pick !== "so101" || !S.state?.one_arm);
+  for (const b of $("so101Arms").querySelectorAll("[data-side]")) b.classList.toggle("on", b.dataset.side === (S.side || ""));
   $("pickActions").classList.toggle("hidden", self);
   $("selfBox").classList.toggle("hidden", !self || !picked || picked.off);
   renderSo101Files();
@@ -611,7 +620,7 @@ async function pickRobot() {
       const fresh = $("embodiment").value === NEW;  // registered by this pick, so the list is asked again after
       const which = { embodiment: fresh ? null : $("embodiment").value };
       const body = S.pick === "custom" ? { custom: { ik_arm: ownArm(), driver: S.driver, ...which } }
-        : S.pick === "so101" ? { body: S.pick, calibration: S.so101Files.filter((f) => f.on).map((f) => f.path), ...which }
+        : S.pick === "so101" ? { body: S.pick, calibration: S.so101Files.filter((f) => f.on).map((f) => f.path), side: S.side || null, ...which }
         : { body: S.pick };
       reply = await api("POST", "/api/robot", body);
       if (fresh) S.embodiments = null;
@@ -626,6 +635,18 @@ async function pickRobot() {
 
 function applyPick(reply) {
   S.robot = reply.robot;
+  SIDES = reply.sides || ALL_SIDES;
+  for (const side of ALL_SIDES) {
+    const on = SIDES.includes(side);
+    for (const id of [`homeView${side === "left" ? "Left" : "Right"}`, `powerView${side === "left" ? "Left" : "Right"}`]) {
+      const box = $(id);
+      if (box) box.classList.toggle("hidden", !on);
+    }
+    const map = $(`reachCanvas-${side}`);
+    if (map && map.parentElement) map.parentElement.classList.toggle("hidden", !on);
+  }
+  S.camRoles = reply.camera_roles || S.robot.roles;
+  S.requiredRoles = reply.required_roles || S.robot.roles;
   S.reach = reply.reach;
   S.reachSpan = {};
   numberSteps();
@@ -655,7 +676,8 @@ function applyPick(reply) {
   const drawn = S.robot.body === "custom" ? `, drawn as ${arm} arm` : "";
   const embodiment = S.robot.custom ? S.robot.custom.embodiment : S.robot.embodiment;
   const reused = reply.reused ? " (already on your account; reused, not registered again)" : "";
-  summary(0, `${S.robot.label}${drawn}. ${embodiment ? `Embodiment ${embodiment}${reused}. ` : ""}Cameras: ${S.robot.roles.join(", ")}.`, true);
+  const arms = S.robot.side ? ` One arm, mounted on the ${S.robot.side}.` : "";
+  summary(0, `${S.robot.label}${drawn}.${arms} ${embodiment ? `Embodiment ${embodiment}${reused}. ` : ""}Cameras: ${camRoles().join(", ")}.`, true);
   go(1);
 }
 
@@ -670,14 +692,14 @@ async function resume(picked) {
     S.opened = true;
     showOpened();
   }
-  if (!(st.assigned.left && st.assigned.right)) return;
+  if (!SIDES.every((side) => st.assigned[side])) return;
   const cal = st.calibration;  // an SO-101 arm being calibrated, or still to calibrate, keeps the page on step 1
   if (cal && (cal.active || SIDES.some((side) => cal.needed[side]))) return;
   summary(1, armsLine(st.assigned), true);
   markRoles();
-  if (!S.robot.roles.every((role) => st.cameras.open.includes(role))) { go(2); return; }
+  if (!requiredRoles().every((role) => st.cameras.open.includes(role))) { go(2); return; }
   summary(2, camsLine(), true);
-  if (!st.home.left || gripperMissing(st.gripper).length) { go(3); return; }
+  if (!SIDES.every((side) => st.home[side]) || gripperMissing(st.gripper).length) { go(3); return; }
   summary(3, homeLine(st.home, st.gripper), true);
   go(S.reach ? 4 : 5);
 }
@@ -725,7 +747,7 @@ function linkProblem(device) {
 function renderDevices(wiggle, assigned) {
   const rows = wiggle ? wiggle.devices : {};
   const opened = S.opened;
-  const arms = assigned && assigned.left && assigned.right ? Object.values(assigned) : null;
+  const arms = assigned && SIDES.every((side) => assigned[side]) ? Object.values(assigned) : null;
   $("devices").replaceChildren(...S.scan.arms.map((device) => {
     const live = rows[device.id];
     const notArm = arms && !arms.includes(device.id);
@@ -813,15 +835,15 @@ function renderWiggle(status) {
   if (!wiggle) return;
   const assigned = status.assigned;
   renderDevices(wiggle, assigned);
-  const done = assigned.left && assigned.right;
+  const done = SIDES.every((side) => assigned[side]);
   const key = JSON.stringify([wiggle.moved, wiggle.several, assigned]);
   if (key === S.askKey) return;
   S.askKey = key;
   const label = (id) => (S.scan.arms.find((d) => d.id === id) || { label: id }).label;
   const ask = $("wiggleAsk");
   if (done) {
-    ask.replaceChildren(el("p", { class: "lead" }, "Both arms found."),
-      el("p", { class: "help" }, `Left: ${label(assigned.left)}. Right: ${label(assigned.right)}.`));
+    ask.replaceChildren(el("p", { class: "lead" }, SIDES.length === 2 ? "Both arms found." : "Arm found."),
+      el("p", { class: "help" }, armsLine(assigned)));
     $("armsDone").disabled = false;
     gate("armsDone", []);
     showRule();
@@ -836,12 +858,11 @@ function renderWiggle(status) {
   } else if (wiggle.moved) {
     ask.replaceChildren(el("p", { class: "lead" }, `You moved: ${label(wiggle.moved)}. Which arm is it?`),
       el("div", { class: "actions" },
-        el("button", { class: "primary", onclick: () => assign(wiggle.moved, "left") }, "Left arm"),
-        el("button", { class: "primary", onclick: () => assign(wiggle.moved, "right") }, "Right arm"),
+        ...SIDES.map((side) => el("button", { class: "primary", onclick: () => assign(wiggle.moved, side) }, side === "left" ? "Left arm" : "Right arm")),
         el("button", { onclick: () => assign(wiggle.moved, "none") }, "Not part of this robot")));
   } else {
     ask.replaceChildren(el("p", { class: "lead" }, el("span", { class: "pulse" }), "Move one arm by hand, a little, any joint."),
-      el("p", { class: "help" }, found ? `${found}. Now move the other arm.` : "We watch every adapter and show you which one moved."));
+      el("p", { class: "help" }, found ? `${found}. Now move the other arm.` : SIDES.length === 1 ? `We watch every adapter and show you which one moved; this is your ${SIDES[0]} arm.` : "We watch every adapter and show you which one moved."));
   }
 }
 
@@ -853,7 +874,7 @@ const JOINT_WORDS = { shoulder_pan: "Base turn", shoulder_lift: "Shoulder", elbo
 function renderCalibration(status) {
   const cal = status.calibration;
   const box = $("calibrate");
-  const found = status.assigned.left && status.assigned.right;
+  const found = SIDES.every((side) => status.assigned[side]);
   if (!cal || !found) { box.classList.add("hidden"); return; }
   const active = cal.active;
   const pending = SIDES.filter((side) => cal.needed[side]);
@@ -874,7 +895,8 @@ function renderCalibration(status) {
       if (!done) return el("p", { class: "help" }, `The ${side} arm is calibrated already.`);
       const moved = Object.entries(done.moved_deg).map(([joint, deg]) => `${(JOINT_WORDS[joint] || joint).toLowerCase()} ${Math.abs(deg).toFixed(1)} degrees`);
       return el("p", { class: "help" }, `The ${side} arm is calibrated. `,
-        moved.length ? `Your middle pose was corrected to the model's: ${moved.join(", ")}. ` : "", ...done.notes.map((n) => `Note: ${n}. `));
+        moved.length ? `Your middle pose was corrected to the model's: ${moved.join(", ")}. ` : "", ...done.notes.map((n) => `Note: ${n}. `),
+        "On the next steps, check the drawing against your arm: a wrist drawn a quarter turn from yours means the wrist roll was set wrong, so calibrate this arm again. ");
     });
     setText($("calLead"), pending.length ? `Calibrate your arms (${pending.length === 2 ? "both" : `the ${pending[0]} one`})` : "Both arms are calibrated.");
     $("calHelp").replaceChildren(...lines,
@@ -887,7 +909,7 @@ function renderCalibration(status) {
   const cancel = el("button", { class: "quiet", onclick: (e) => busy([e.target], () => guard("calErr", () => api("POST", "/api/calibrate/cancel"))) }, "Cancel");
   if (active.stage === "middle") {
     setText($("calLead"), `${active.side[0].toUpperCase()}${active.side.slice(1)} arm, 1 of 2: put it in the middle pose`);
-    $("calHelp").replaceChildren(el("p", { class: "help" }, "Its motors are off now: hold it. Bend it into the pose in the drawing: upper arm straight up, forearm straight forward, wrist in line with the forearm, gripper pointing forward and level, jaws closed. Close is enough; the wizard corrects it in the next step. Then press Set middle pose."));
+    $("calHelp").replaceChildren(el("p", { class: "help" }, "Its motors are off now: hold it. Bend it into the pose in the drawing: upper arm straight up, forearm straight forward, wrist in line with the forearm, gripper pointing forward and level, jaws closed. Close is enough for every joint but one; the wizard corrects those in the next step. The wrist roll it cannot correct: turn the wrist until the gripper, its jaws and its camera sit exactly as in the drawing, not the way the arm rests. Then press Set middle pose."));
     $("calActions").replaceChildren(el("button", { class: "primary", onclick: (e) => busy([e.target], () => guard("calErr", () => api("POST", "/api/calibrate/middle"))) }, "Set middle pose"), cancel);
     if (active.middle_frame) {
       $("calViews").classList.remove("hidden");
@@ -898,7 +920,7 @@ function renderCalibration(status) {
     return;
   }
   setText($("calLead"), `${active.side[0].toUpperCase()}${active.side.slice(1)} arm, 2 of 2: move each joint from one end to the other`);
-  $("calHelp").replaceChildren(el("p", { class: "help" }, "One joint at a time, slowly, all the way to where it stops at each end, then back. Open and close the gripper fully. The wrist roll is not needed. Each bar fills when its joint has gone far enough; then press Finish."));
+  $("calHelp").replaceChildren(el("p", { class: "help" }, "One joint at a time, slowly, all the way to where it stops at each end, then back. Open and close the gripper fully, until the jaws stop: they will open only as far as you move them here. The wrist roll is not needed. Each bar fills when its joint has gone far enough; then press Finish."));
   $("calActions").replaceChildren(el("button", { class: "primary", onclick: (e) => busy([e.target], () => guard("calErr", () => api("POST", "/api/calibrate/finish"))) }, "Finish"), cancel);
   drawCalJoints(active.joints);
 }
@@ -949,7 +971,7 @@ async function shootAll() {
       cam.rotate = 0;
       cam.turn = turnButton(() => turnCamera(cam), cam.rotate);
       const frame = el("div", { class: "frame" }, el("span", { class: "msg" }, "Taking a picture..."));
-      const roles = el("div", { class: "roles" }, S.robot.roles.map((role) => el("button", {
+      const roles = el("div", { class: "roles" }, camRoles().map((role) => el("button", {
         "data-role": role, onclick: () => setCamera(role, cam),
       }, S.labels[role].short)));
       const how = { port: "Named by its USB port: keep it in this port.", serial: "Named by its serial number.", typed: "Typed: opened as written." }[cam.bound];
@@ -1009,7 +1031,7 @@ function setCamera(role, cam) {
 const TURN_CSS = { 0: "", 90: "rotate(90deg) scale(0.5625)", 180: "rotate(180deg)", 270: "rotate(270deg) scale(0.5625)" };
 function turnTiles() {
   for (const cam of S.shots) {
-    const role = S.robot.roles.find((r) => holds(S.cams[r], cam));
+    const role = camRoles().find((r) => holds(S.cams[r], cam));
     if (role) cam.rotate = Number(S.cams[role].rotate || 0);
     cam.img.style.transform = TURN_CSS[cam.rotate] || "";
     showTurn(cam.turn, cam.rotate);
@@ -1020,7 +1042,7 @@ function turnTiles() {
 // next); live views already open open again turned.
 function turnCamera(cam) {
   cam.rotate = (cam.rotate + 90) % 360;
-  for (const role of S.robot.roles) if (holds(S.cams[role], cam)) S.cams[role].rotate = cam.rotate;
+  for (const role of camRoles()) if (holds(S.cams[role], cam)) S.cams[role].rotate = cam.rotate;
   markRoles();
   if (!$("compare").classList.contains("hidden")) return liveViews();
 }
@@ -1035,17 +1057,18 @@ function markRoles() {
     });
     cam.tile.classList.toggle("taken", taken);
   }
-  $("camRows").replaceChildren(...S.robot.roles.map((role) => {
+  $("camRows").replaceChildren(...camRoles().map((role) => {
     const row = S.cams[role];
     const field = (key) => el("div", {}, el("label", { class: "field" }, key), el("input", { value: row[key], oninput: (e) => { row[key] = e.target.value; if (key === "rotate") turnTiles(); else reopenSoon(e.target.value); } }));
     return el("div", { style: "margin-top:12px" }, el("div", { class: "note" }, `${S.labels[role].label}: ${row.value || "no camera yet"}`),
       el("div", { class: "row c4" }, field("width"), field("height"), field("fps"), field("rotate")));
   }));
   turnTiles();
-  gate("liveViews", S.robot.roles.filter((role) => !S.cams[role].value).map((role) => [`a camera for ${S.labels[role].label}`, "gallery"]));
+  gate("liveViews", requiredRoles().filter((role) => !S.cams[role].value).map((role) => [`a camera for ${S.labels[role].label}`, "gallery"]));
 }
 
-function cameraRows() { return S.robot.roles.map((role) => ({ ...S.cams[role], name: role })); }
+// The rows posted: every role the page asks for; on a one-arm robot a role left without a camera is left out.
+function cameraRows() { return shownRoles().map((role) => ({ ...S.cams[role], name: role })); }
 
 // A width, height or frame rate typed while the live views are shown opens them again with it once typing stops for
 // REOPEN_MS, so the feed shows what the camera gives for it; only a whole number does, never a half-typed "1280x".
@@ -1093,10 +1116,10 @@ async function liveViews() {
     let opened;
     try { opened = (await api("POST", "/api/cameras/open", { cameras: rows })).opened; } finally { $("liveViews").disabled = false; }
     const t = Date.now();
-    const kinds = S.robot.roles.map(refKind);
+    const kinds = camRoles().map(refKind);
     const note = S.status && S.status.cameras.reference_note;
     $("compareNote").textContent = (note ? note + " " : "") + (kinds.includes("example") ? COMPARE_NOTE.example : kinds.includes("yam") ? COMPARE_NOTE.yam : kinds.includes("dataset") ? COMPARE_NOTE.dataset : COMPARE_NOTE.none);
-    $("compareRows").replaceChildren(...S.robot.roles.map((role) => el("div", {},
+    $("compareRows").replaceChildren(...shownRoles().map((role) => el("div", {},
       el("div", { class: "rolehead" }, el("h3", {}, S.labels[role].label), el("span", { class: "err", "data-camstate": role })),
       el("div", { class: "compare" },
         el("div", {}, el("div", { class: "turnbar" }), refFrame(role, t), el("div", { class: "cap" }, refCaption(role))),
@@ -1171,7 +1194,7 @@ function renderDatasetKeys() {
   const box = $("datasetKeys");
   box.classList.toggle("hidden", !S.dataset);
   if (!S.dataset) return;
-  box.replaceChildren(...S.robot.roles.map((role) => el("div", {}, el("label", { class: "field" }, S.labels[role].label),
+  box.replaceChildren(...camRoles().map((role) => el("div", {}, el("label", { class: "field" }, S.labels[role].label),
     el("select", { onchange: async (e) => {
       await guard("camErr", () => api("POST", "/api/dataset/keys", { keys: { [role]: e.target.value || null } }));
       document.querySelectorAll(`img[data-ref="${role}"]`).forEach((img) => { img.src = `/api/reference?role=${role}&episode=0&t=${Date.now()}`; });
@@ -1200,7 +1223,7 @@ function showHome() {
   }
   if (S.homeBusy) return;
   S.homeBusy = true;
-  armViews({ left: "homeViewLeft", right: "homeViewRight" }, { left: now.left.frame, right: now.right.frame })
+  armViews({ left: "homeViewLeft", right: "homeViewRight" }, Object.fromEntries(SIDES.map((side) => [side, now[side].frame])))
     .then((views) => { V.home = views; })
     .catch((exc) => { $("homeErr").textContent = exc.message; })
     .finally(() => { S.homeBusy = false; });
@@ -1253,14 +1276,14 @@ async function recordGripper(end) {
 
 function armsLine(assigned) {
   const label = (id) => (S.scan.arms.find((d) => d.id === id) || { label: id }).label;
-  return `Left: ${label(assigned.left)}. Right: ${label(assigned.right)}.`;
+  return SIDES.map((side) => `${side === "left" ? "Left" : "Right"}: ${label(assigned[side])}.`).join(" ");
 }
-function camsLine() { return S.robot.roles.map((role) => `${S.labels[role].label}: ${S.cams[role].value}`).join(". "); }
+function camsLine() { return shownRoles().map((role) => `${S.labels[role].label}: ${S.cams[role].value}`).join(". "); }
 function homeLine(home, gripper) {
   const fmt = (s) => S.joints.map((i) => home[s][i].toFixed(0)).join(", ");
   const ends = (s) => `${gripper.ends[s].gripper_closed_deg.toFixed(0)} to ${gripper.ends[s].gripper_open_deg.toFixed(0)}`;
-  const grips = gripper && gripper.ends ? ` Grippers: left ${ends("left")}, right ${ends("right")} degrees.` : "";
-  return `Home: left [${fmt("left")}], right [${fmt("right")}] degrees.${grips}`;
+  const grips = gripper && gripper.ends ? ` Grippers: ${SIDES.map((s) => `${s} ${ends(s)}`).join(", ")} degrees.` : "";
+  return `Home: ${SIDES.map((s) => `${s} [${fmt(s)}]`).join(", ")} degrees.${grips}`;
 }
 
 // A home joint past the model's range (POST /api/home's out_of_range), as one sentence: its reading, the range and
@@ -1380,7 +1403,7 @@ function drawReach(side, reach) {
 
 function reachLine(reach) {
   const one = (side) => (reach.points[side].length ? `${areaCm2(reach.points[side], reach).toLocaleString()} cm²` : "nothing");
-  return `Painted: left arm ${one("left")}, right arm ${one("right")}.`;
+  return `Painted: ${SIDES.map((side) => `${side} arm ${one(side)}`).join(", ")}.`;
 }
 
 // Step 5: the powered checks. Each drawing follows its arm's readings, the joint being nudged highlighted; at the end
@@ -1390,7 +1413,7 @@ async function powerViews(now, nudging) {
   if (!V.power) {
     V.busy = true;
     try {
-      V.power = await armViews({ left: "powerViewLeft", right: "powerViewRight" }, { left: now.left.frame, right: now.right.frame });
+      V.power = await armViews({ left: "powerViewLeft", right: "powerViewRight" }, Object.fromEntries(SIDES.map((side) => [side, now[side].frame])));
     } catch (exc) { $("motionErr").textContent = exc.message; return; } finally { V.busy = false; }
   }
   for (const side of SIDES) {
@@ -1415,7 +1438,7 @@ function renderMotion(status) {
     return;
   }
   setText($("motionPhase"), active ? `Now: ${motion.phase}` : "");
-  const groups = { hold: "Hold", nudge: "Nudge", sweep: "Sweep", watchdog: "Follow", limit: "Limit", eyes: "Eyes" };
+  const groups = { hold: "Hold", nudge: "Nudge", sweep: "Sweep", watchdog: "Follow", limit: "Limit", eyes: "Eyes", alarm: "Guard" };
   setKids($("results"), JSON.stringify([motion.results, motion.notes]), () => [
     ...motion.results.map((row) => el("div", { class: "result" },
       el("span", { class: row.finding.state === "pass" ? "ok" : "no" }, row.finding.state === "pass" ? "✓" : "!"),
@@ -1507,7 +1530,8 @@ async function save() {
   await busy([$("saveBtn")], () => guard("saveErr", async () => {
     const reply = await api("POST", "/api/save", { cameras: cameraRows() });
     const missing = reply.live_missing.length ? ` The live view is off until you install the live extra (${reply.live_missing.join(", ")}) and save again.` : "";
-    $("savedLine").textContent = `Saved ${reply.config_path}. This station is ${reply.robot.name} (${reply.robot.id}) on ${reply.platform}.${missing}`;
+    const kept = reply.kept ? ` The station file you had before named a different number of arms and was kept as ${reply.kept}: copy it back over ${reply.config_path} to return to that setup.` : "";
+    $("savedLine").textContent = `Saved ${reply.config_path}. This station is ${reply.robot.name} (${reply.robot.id}) on ${reply.platform}.${missing}${kept}`;
     $("savedYaml").textContent = reply.yaml;
     $("saved").classList.remove("hidden");
   }));
@@ -1671,7 +1695,8 @@ $("camsDone").onclick = async () => {
   go(3);
 };
 $("homeOk").onclick = homeOk;
-for (const side of SIDES) {
+for (const b of $("so101Arms").querySelectorAll("[data-side]")) b.onclick = () => { S.side = b.dataset.side; renderRobots(); };
+for (const side of ALL_SIDES) {
   $(`reachClear-${side}`).onclick = () => guard("reachErr", async () => {
     await api("POST", "/api/reach/clear", { side });
     S.reachSpan[side] = 0;
@@ -1761,7 +1786,7 @@ function nextSteps() {
       el("button", { class: "copy", "data-copy": "nextCmd" }, "Copy")),
     el("p", {}, "Then press Start in Live view:"),
     el("div", { class: "actions" }, el("a", { class: "go", href: live, target: "_blank", rel: "noopener" }, "Open Live view")),
-    el("p", { class: "note" }, "Or one run from the terminal: dreamcli robot run --task \"<what to do>\" (--dry-run first to check without moving). You can close this page."),
+    el("p", { class: "note" }, `Or one run from the terminal: dreamcli robot run --task "<what to do>" (--dry-run first to check without moving). You can close this page.`),
   ];
 }
 $("finish").onclick = () => busy([$("finish")], async () => {

@@ -440,7 +440,7 @@ wheels = [
 
 [[package]]
 name = "dreamlabs"
-version = "1.0.47"
+version = "1.0.49"
 source = { editable = "." }
 dependencies = [
     { name = "av" },
@@ -483,6 +483,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+rebot = [
+    { name = "lerobot-robot-seeed-b601", marker = "python_full_version >= '3.12'" },
+]
 so101 = [
     { name = "lerobot", extra = ["feetech"], marker = "python_full_version >= '3.12'" },
 ]
@@ -507,6 +510,7 @@ requires-dist = [
     { name = "jaxlie", marker = "python_full_version >= '3.11'", specifier = "==1.5.0" },
     { name = "jaxtyping", marker = "python_full_version >= '3.11'" },
     { name = "lerobot", extras = ["feetech"], marker = "python_full_version >= '3.12' and extra == 'so101'", specifier = ">=0.5" },
+    { name = "lerobot-robot-seeed-b601", marker = "python_full_version >= '3.12' and extra == 'rebot'", specifier = ">=1.0.5" },
     { name = "loguru", marker = "python_full_version >= '3.11'" },
     { name = "mink", specifier = ">=0.0.13" },
     { name = "mujoco", specifier = ">=3.3.5" },
@@ -532,7 +536,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=13" },
     { name = "yourdfpy", marker = "python_full_version >= '3.11'", specifier = "==0.0.60" },
 ]
-provides-extras = ["hardware", "ui", "live", "record", "so101"]
+provides-extras = ["hardware", "ui", "live", "record", "so101", "rebot"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -543,7 +547,7 @@ dev = [
 
 [[package]]
 name = "dreamlabs-client"
-version = "1.1.12"
+version = "1.1.14"
 source = { editable = "dream_client" }
 dependencies = [
     { name = "numpy" },
@@ -974,6 +978,20 @@ feetech = [
 ]
 
 [[package]]
+name = "lerobot-robot-seeed-b601"
+version = "1.0.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "lerobot" },
+    { name = "motorbridge" },
+    { name = "python-can" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5e/74/8eec85fc62f38bcfc9f6f080ba009eee6e8e135b26468ff0f880bdcad650/lerobot_robot_seeed_b601-1.0.5.tar.gz", hash = "sha256:9f7c89ab812b80233d95865c3ec5bbe7c2d50e4617e5e12e43f5427ac8dfbf90", size = 24857, upload-time = "2026-09-15T05:54:52.595Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9c/e7/fc4e11a6ff8edca891749db277d86ed9da9a781ba60a4bb2305c77ef56f0/lerobot_robot_seeed_b601-1.0.5-py3-none-any.whl", hash = "sha256:b318b90eaf66e3c1ef7a82b04b98f12608ebd1e98532fc80df7e50e3f4e9bd0e", size = 24923, upload-time = "2026-09-15T05:54:51.392Z" },
+]
+
+[[package]]
 name = "loguru"
 version = "0.7.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1277,6 +1295,26 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/40/49/0f8c498a28c0efa5f5c95a9e374c83ec1385ca41d0e85e7cf40e5d519a21/ml_dtypes-0.5.4-cp313-cp313t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:531eff30e4d368cb6255bc2328d070e35836aa4f282a0fb5f3a0cd7260257298", size = 5366453, upload-time = "2025-11-17T22:32:07.115Z" },
     { url = "https://files.pythonhosted.org/packages/8c/27/12607423d0a9c6bbbcc780ad19f1f6baa2b68b18ce4bddcdc122c4c68dc9/ml_dtypes-0.5.4-cp313-cp313t-win_amd64.whl", hash = "sha256:cb73dccfc991691c444acc8c0012bee8f2470da826a92e3a20bb333b1a7894e6", size = 225612, upload-time = "2025-11-17T22:32:08.615Z" },
     { url = "https://files.pythonhosted.org/packages/e5/80/5a5929e92c72936d5b19872c5fb8fc09327c1da67b3b68c6a13139e77e20/ml_dtypes-0.5.4-cp313-cp313t-win_arm64.whl", hash = "sha256:3bbbe120b915090d9dd1375e4684dd17a20a2491ef25d640a908281da85e73f1", size = 164145, upload-time = "2025-11-17T22:32:09.782Z" },
+]
+
+[[package]]
+name = "motorbridge"
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/5c/0b/9fa9e5e3edc6816235e771014e0ae374e85ceed8f86c1bacbb8a62d2dc12/motorbridge-0.6.1.tar.gz", hash = "sha256:a010a47eb34352a404b40ce7311bc9e8a7581330fa3d3bddfa2ac843ddde55bf", size = 51249, upload-time = "2026-11-20T07:04:25.425Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/63/deb1d188bb485be32460ad54375263da922a6655ed52e017f4b8c86a8ca7/motorbridge-0.6.1-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:12d2de253afc8d8372c5eaa05772fb428ac09ebfcfadc42e7a168313fcddfe35", size = 1311066, upload-time = "2026-11-20T07:04:09.2Z" },
+    { url = "https://files.pythonhosted.org/packages/93/63/6cd59251c88dfd2b7d68ef122f80846dc77daf93d96400350ce265e46219/motorbridge-0.6.1-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d515825d8992dc240f689bf5f545e4e4de56489dc80b02b614464e81f3957683", size = 1406986, upload-time = "2026-11-20T07:04:10.268Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/61/01f33b1c6dd53e0cbb961f2605547edc2a4e80b5f2a11cc584aeead0a5a5/motorbridge-0.6.1-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:857921d45381018875fd94dadbf035c2f5e9048d353077a6568cb8112eddaa95", size = 1423930, upload-time = "2026-11-20T07:04:11.624Z" },
+    { url = "https://files.pythonhosted.org/packages/25/5f/9d21541ac3993f9c98128713ccff6a0ad281a0ee064374dbf21a16b28ef1/motorbridge-0.6.1-cp311-cp311-win_amd64.whl", hash = "sha256:08f3c997e10f2c2ba2f22f3491f4599d7f2f861bb9b78f8f532eb009c8140ac7", size = 1092567, upload-time = "2026-11-20T07:04:12.63Z" },
+    { url = "https://files.pythonhosted.org/packages/26/87/70efbe3292a6f5d1cb332aee36aefda66c278eaa1bb53ebd93523ec240e3/motorbridge-0.6.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:c4a3af38c7c9928fc445f4a2ebddb197bc24259645512254476bb78f1b826768", size = 1311068, upload-time = "2026-11-20T07:04:13.834Z" },
+    { url = "https://files.pythonhosted.org/packages/41/9e/286fce6800451a684b2a5a92d22481c374a1d96b61fd7aa23aa60645b406/motorbridge-0.6.1-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:afcaf2eced37fba9dec6d85ec1fef967ba1afc4e9ae671ebab15c1d06845d27b", size = 1406984, upload-time = "2026-11-20T07:04:15.036Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/b7/3971a8973c7d1fa5d1d975d092ad2f06855f98f4df13f542c297c796cc59/motorbridge-0.6.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:bf0db117f1fc0c0849542e1073a15dbacc412ead905a07164c957ed7b6306412", size = 1423932, upload-time = "2026-11-20T07:04:16.128Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/10/84b96f8713ff2c32e97f46a21953765125b7f1ce1ade4c7dd69c398016dc/motorbridge-0.6.1-cp312-cp312-win_amd64.whl", hash = "sha256:535b041740a1a0512bb04fcc9682865e141e703259e426c9d6ead4e46db28fb5", size = 1092564, upload-time = "2026-11-20T07:04:17.664Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/15/3ae285c09263d75be02667ca1e50a216e51248353fa631fb27f199e57bfe/motorbridge-0.6.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:aad85ec51deb3537fbeec109901ab1fda5e8d9412551bc626b3eb364721a672a", size = 1311067, upload-time = "2026-11-20T07:04:19.312Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/f9/1333e1bfc1e17e776fe2dfe886fb00f7197c58db681f91708fa73d169744/motorbridge-0.6.1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:41c9b20ecd89ddc34916ad2cce1ff44973aa99d7da877929dc2494193798ef7e", size = 1406986, upload-time = "2026-11-20T07:04:20.907Z" },
+    { url = "https://files.pythonhosted.org/packages/22/67/3f253c86b5bdfb957d1060808adc1a1ebdfe5fc8d498bfcb91baadfe4401/motorbridge-0.6.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:8d13ea8f59f5c83855c653b3c214f482723687c4a985cef776854a89605fffc8", size = 1423932, upload-time = "2026-11-20T07:04:22.097Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/08/e28266a605f83e6900d157cffba69291b9a45a6ac37ef2ff8d0962beb54a/motorbridge-0.6.1-cp313-cp313-win_amd64.whl", hash = "sha256:e72724181f4c57b9513357ad3fa60187f521f2b13ef09a019ffaf0c178965732", size = 1091202, upload-time = "2026-11-20T07:04:23.146Z" },
 ]
 
 [[package]]

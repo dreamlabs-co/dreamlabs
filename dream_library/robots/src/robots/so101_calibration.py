@@ -48,6 +48,11 @@ LONG_RANGE_DEG = 10.0
 MAX_SHIFT_DEG = 25.0
 ## The least range a joint must be moved through before Finish, degrees: the gripper and any joint with no reference.
 MIN_RANGE_DEG = 30.0
+## How far an SO-101's gripper servo turns from jaws closed to jaws fully open, degrees: about what a follower arm's
+## records (two calibrations of one arm measured 127 and 129). The page's bar fills against it, less
+## #SHORT_RANGE_DEG; a gripper moved less is still written, with a note (`ArmCalibration.finish()`), since a hand of
+## another make may turn less.
+GRIPPER_SPAN_DEG = 120.0
 ## What the page calls each servo's joint (`setup_wizard.js`, JOINT_WORDS), so a message names the bar it means.
 JOINT_WORDS = {
     "shoulder_pan": "base turn",
@@ -155,8 +160,9 @@ class JointProgress:
     - now_deg: Where it is, degrees from the middle pose set.
     - low_deg: The lowest it has been since, degrees.
     - high_deg: The highest, degrees.
-    - target_deg: How far it should turn end to end (the reference's), or None for one with no reference.
-    - done: Whether it has been moved far enough.
+    - target_deg: How far it should turn end to end (the reference's, the gripper's #GRIPPER_SPAN_DEG), or None for
+      one with no reference.
+    - done: Whether it has been moved far enough: the gripper, whether its jaws went all the way.
     """
 
     name: str
@@ -275,6 +281,8 @@ class ArmCalibration:
                 continue
             span = (self._high[name] - self._low[name]) * _DEG_PER_TICK
             target = self._ranges[name].span_deg if name in self._ranges else None
+            if target is None and name == GRIPPER_JOINT:
+                target = GRIPPER_SPAN_DEG
             enough = MIN_RANGE_DEG if target is None else target - SHORT_RANGE_DEG
             out.append(
                 JointProgress(
@@ -293,7 +301,9 @@ class ArmCalibration:
 
         Each joint with a reference has its zero moved by how far the middle of its recorded range is from the
         reference's, when the two ranges are the same length (#SHORT_RANGE_DEG, #LONG_RANGE_DEG) and the move is at
-        most #MAX_SHIFT_DEG. The wrist roll gets the whole turn, as LeRobot gives it.
+        most #MAX_SHIFT_DEG. The wrist roll gets the whole turn, as LeRobot gives it. A gripper moved at least
+        #MIN_RANGE_DEG but short of an SO-101's own travel (#GRIPPER_SPAN_DEG) is written as moved, with a note: the
+        range recorded is all the jaws open to afterwards.
 
         @param directory Where to write the file (#robots.setup_session.SO101_CALIBRATION_DIR).
         @param name The file's name without `.json`: LeRobot's robot id.
@@ -305,7 +315,13 @@ class ArmCalibration:
         if self.stage != "range":
             raise ValueError("set the middle pose first")
         self.poll()
-        short = [JOINT_WORDS[p.name] for p in self.progress() if not p.done]
+        progress = self.progress()
+        gripper_deg = (self._high[GRIPPER_JOINT] - self._low[GRIPPER_JOINT]) * _DEG_PER_TICK
+        short = [
+            JOINT_WORDS[p.name]
+            for p in progress
+            if not p.done and not (p.name == GRIPPER_JOINT and gripper_deg >= MIN_RANGE_DEG)
+        ]
         if short:
             raise ValueError(
                 f"move {', '.join(short)} all the way from one end to the other: each bar fills when it has gone far "
@@ -314,6 +330,12 @@ class ArmCalibration:
         entries: dict[str, feetech.Calibration] = {}
         moved: dict[str, float] = {}
         notes: list[str] = []
+        if any(p.name == GRIPPER_JOINT and not p.done for p in progress):
+            notes.append(
+                f"the gripper was moved {gripper_deg:.0f} degrees, and an SO-101's jaws turn about "
+                f"{GRIPPER_SPAN_DEG:.0f} from closed to fully open: the jaws now open only as far as you moved them, "
+                "so if you did not open and close them all the way, calibrate this arm again"
+            )
         for joint in so101.JOINTS:
             low, high, homing = self._low[joint.name], self._high[joint.name], self._homing[joint.name]
             if joint.name == FULL_TURN_JOINT:

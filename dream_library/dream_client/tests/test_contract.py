@@ -609,6 +609,25 @@ def test_c37_unauthorized_is_never_retried(
     assert "keys work only on the site that made them (dev, staging and production are separate)" in str(refused.value)
 
 
+def test_c37_over_cap_says_the_budget_cap_not_the_key(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]
+) -> None:
+    """C-37: a key refused `over_cap` says the account's budget cap paused it and how to raise it, not that the key
+    may be from another site, mistyped or revoked."""
+    server.fail_next("DA-1000", "over_cap")
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    message = str(refused.value)
+    assert (refused.value.code, refused.value.reason) == ("DA-1000", "over_cap")
+    assert len(server.requests) == 1
+    assert "DA-1000 UNAUTHORIZED (over_cap)" in message
+    assert "passed its monthly budget cap" in message
+    assert "raise the budget cap on the platform's Billing page" in message
+    assert "revoked" not in message and "another site" not in message
+
+
 # ----------------------------------------------------------------------------- episodes
 
 

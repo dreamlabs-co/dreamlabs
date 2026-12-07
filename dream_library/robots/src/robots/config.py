@@ -223,6 +223,17 @@ MAKERS_CONTROL_HZ = 20.0
 METAL_CONTROL_HZ = 20.0
 ## The SO-101's tick rate unless the file names another: 20, the action rate every body plays Dream-1's chunks at.
 SO101_CONTROL_HZ = 20.0
+
+## The `can_channel` of the arm a one-arm SO-101 file does not name (`AppConfig.single_arm`): never opened.
+STANDIN_CHANNEL = "none"
+
+## Where an SO-101 arm rests, per side, in the loop's units (dream's `so101_faas` rest pose, one URDF per side): the
+## `home` of the stand-in arm a one-arm file does not name: where it reads parked inside the station, never sent to
+## the model (`robots.single_arm.OneArmWire`).
+SO101_REST_RAD: dict[str, tuple[float, ...]] = {
+    "left": (0.3409, -1.7104, 1.5285, 1.1724, -1.4119, 0.0),
+    "right": (-0.3722, -1.6763, 1.459, 1.0564, -1.4099, 0.0),
+}
 ## A `max_stall_ticks` under one late reply reads as this: at 10, one late reply ends an SO-101 run.
 MAX_STALL_TICKS = 240
 ## Where an SO-101's serial port must be named from: a `/dev/ttyACM*` name changes when a cable is replugged, so the
@@ -391,6 +402,10 @@ class CustomConfig:
     - embodiment: The embodiment your fine-tune was trained on, `<username>/<name>` as `dream.DreamClient`'s
       get_embodiments() lists it: its config is the wire (`robots.adapter.EefWire`). The setup wizard registers one
       for an arm whose URDF it takes (`robots.adapter.zero_shot_embodiment`), which runs Dream Labs' base models.
+    - single_arm: The side of the one arm the file names, `"left"` or `"right"`: an SO-101 file with one
+      `follower_*` section. The other side's #ArmConfig is a stand-in
+      (#STANDIN_CHANNEL as its channel, the side's rest pose as `home`) that `robots.single_arm` parks and never
+      opens. None: two arms, every other body and every two-arm file.
     - grip_scale: What the embodiment's `<side>_gripper` part reads with the gripper fully open (the loop's 1.0), in
       the datasets' own unit; None when it records no `<side>_gripper`.
     """
@@ -624,6 +639,7 @@ class AppConfig:
     custom: CustomConfig | None = None
     ## Only an SO-101 has one at the top level (a robot of your own names it in `custom`).
     embodiment: str | None = None
+    single_arm: str | None = None
     ## None runs the body's default model.
     checkpoint: str | None = None
     ## The model's tool poses, solved to joints, on every body but the YAM, whose default
@@ -747,16 +763,22 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
     control_hz = _read_positive_float(raw, "control_hz", "", default=default_hz.get(body, AppConfig.control_hz))
     action_timeout_s = _read_positive_float(raw, "action_timeout_s", "", default=AppConfig.action_timeout_s)
     warn_c, stop_c = _read_motor_temps(raw, body)
+    single_arm = _read_single_arm(raw, body)
+    arms = {
+        key: (
+            _standin_arm(side)
+            if single_arm is not None and side != single_arm
+            else dataclasses.replace(_read_arm(raw, key, body, base), temp_warn_c=warn_c, temp_stop_c=stop_c)
+        )
+        for side, key in (("left", "follower_l"), ("right", "follower_r"))
+    }
     return AppConfig(
         body=body,
         custom=custom,
         embodiment=_read_str(raw, "embodiment", "") if body == "so101" else None,
-        follower_l=dataclasses.replace(
-            _read_arm(raw, "follower_l", body, base), temp_warn_c=warn_c, temp_stop_c=stop_c
-        ),
-        follower_r=dataclasses.replace(
-            _read_arm(raw, "follower_r", body, base), temp_warn_c=warn_c, temp_stop_c=stop_c
-        ),
+        single_arm=single_arm,
+        follower_l=arms["follower_l"],
+        follower_r=arms["follower_r"],
         cameras=cameras,
         task=_read_optional_task(raw),
         control_hz=control_hz,
@@ -1584,6 +1606,40 @@ def _read_bool(section: dict[str, Any], key: str, path: str, default: bool) -> b
     if not isinstance(value, bool):
         raise errors.ConfigError(f"config key '{_dotted(path, key)}' must be a bool, got {_describe(value)}")
     return value
+
+
+def _read_single_arm(raw: dict[str, Any], body: str) -> str | None:
+    """Which side a one-arm file names, or None for a two-arm file.
+
+    The file is the switch: an SO-101 file with one `follower_*` section is a one-arm station on every command, in
+    any terminal, so `dreamcli robot up`, `run` and `down` never depend on a variable being set. The setup wizard
+    writes such a file when an SO-101 is picked as one arm (`robots.setup_wizard`).
+
+    @param raw The top-level mapping.
+    @param body The config's body.
+    @return `"left"` or `"right"` when the file has exactly one `follower_*` section; None when it has both (or
+        neither, which #_read_arm then refuses as before).
+    @throws ConfigError One section is missing on a body other than an SO-101: the message names the key.
+    """
+    present = [side for side, key in (("left", "follower_l"), ("right", "follower_r")) if key in raw]
+    if len(present) != 1:
+        return None
+    missing = "follower_r" if present[0] == "left" else "follower_l"
+    if body != "so101":
+        raise errors.ConfigError(
+            f"config key '{missing}' is required: a one-arm file is for 'body: so101' only; "
+            f"this file's body is {body!r}"
+        )
+    return present[0]
+
+
+def _standin_arm(side: str) -> ArmConfig:
+    """The #ArmConfig of the arm a one-arm file does not name: parked at the side's rest pose, never opened.
+
+    @param side `"left"` or `"right"`, the missing side.
+    @return The stand-in's config.
+    """
+    return ArmConfig(can_channel=STANDIN_CHANNEL, home=SO101_REST_RAD[side])
 
 
 def _require(section: dict[str, Any], key: str, path: str) -> Any:

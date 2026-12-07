@@ -59,6 +59,16 @@ def load(name: str, what: str) -> Any:
             spec.loader.exec_module(module)
         else:
             module = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        missing = (exc.name or "").partition(".")[0]
+        if not missing or module_name == exc.name or module_name.startswith(f"{exc.name}."):
+            raise errors.ConfigError(f"your {what}'s module {module_name!r} does not load here: {exc}") from exc
+        # The module loads but imports a package this environment lacks: name it and the install for this Python.
+        raise errors.ConfigError(
+            f"your {what}'s module {module_name!r} needs the Python package {missing!r}, which is not installed in "
+            f"this environment ({sys.prefix}): run {sys.executable} -m pip install {missing} (or the package that "
+            f"provides {missing!r}), then run the command again"
+        ) from exc
     except (ImportError, OSError) as exc:
         raise errors.ConfigError(f"your {what}'s module {module_name!r} does not load here: {exc}") from exc
     if not hasattr(module, attribute):

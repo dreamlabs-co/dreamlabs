@@ -196,6 +196,12 @@ CAUSES: dict[str, Cause] = {
         "The robot stops in the middle of runs.",
         "Let the motor cool, or clear what it pressed against. Then click Scan again in Connect arms.",
     ),
+    "lost_contact": Cause(
+        "A motor lost contact with the computer: it got no command for too long.",
+        "The robot stops in the middle of runs.",
+        "Check that arm's CAN cable and power, then click Scan again in Connect arms. If it happens again with the "
+        "cable in, the computer fell behind sending commands: close other heavy programs and test again.",
+    ),
     "eyes": Cause(
         "You saw the arm move unlike the drawing.",
         _MAPPING_IMPACT,
@@ -218,7 +224,11 @@ GO_ON: dict[bool, str] = {
 
 LET_GO_CAUSES = frozenset({"not_followed", "too_far", "gripper_write"})
 
-PARK_CAUSES = frozenset({"blocked", "alarm"})
+PARK_CAUSES = frozenset({"blocked", "alarm", "lost_contact"})
+
+## How a Damiao motor's alarm names fault 0xD, no command for too long (#robots.damiao.FAULT_TEXT): the one alarm whose
+## fix is the link to the computer, not heat or load.
+LOST_CONTACT_FAULT = "fault 0xD,"
 
 
 @dataclasses.dataclass(frozen=True)

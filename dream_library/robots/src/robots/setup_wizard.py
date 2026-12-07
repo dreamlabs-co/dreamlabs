@@ -91,6 +91,7 @@ import math
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -131,6 +132,7 @@ from robots import (
     setup_session,
     setup_urdf,
     setup_view,
+    single_arm,
     so101,
 )
 
@@ -254,6 +256,8 @@ def build_config(
             "embodiment": robot.custom.embodiment,
         }
     for side, key in (("left", "follower_l"), ("right", "follower_r")):
+        if side not in arms:
+            continue  # a one-arm SO-101: the station stands in for this side (robots.single_arm)
         arm = arms[side]
         mapping[key] = {
             "can_channel": arm["can_channel"],
@@ -525,12 +529,36 @@ class Saved:
     - live_missing: The `live` extra's modules that are not installed. Empty means the file carries a `live`
       section; otherwise it carries none and the station runs without the live view until the extra is installed
       and the file is saved again.
+    - kept: Where the file Save replaced was copied first, when it named a different number of arms than the new one
+      (kept_copy()); None when nothing was copied.
     """
 
     text: str
     robot: dict[str, Any]
     platform: str
     live_missing: tuple[str, ...]
+    kept: str | None = None
+
+
+def kept_copy(path: pathlib.Path, old: dict[str, Any], mapping: dict[str, Any]) -> pathlib.Path | None:
+    """Where the existing station file is copied before Save replaces it with one for a different number of arms.
+
+    A two-arm SO-101 owner who sets up one arm (or the reverse) keeps the file that ran before, beside the new one:
+    `station.two-arm.yaml` or `station.one-arm.yaml` next to `station.yaml`. Copying it back over the station file
+    returns the station to what it was; the calibration files it names are not touched by Save.
+
+    @param path The config file Save is about to replace.
+    @param old The existing file's mapping (`{}` when there is none).
+    @param mapping The mapping about to be written.
+    @return The copy's path, or None when the two files name the same number of arms or there is no existing file.
+    """
+    sections = ("follower_l", "follower_r")
+    before = sum(key in old for key in sections)
+    after = sum(key in mapping for key in sections)
+    if before == 0 or before == after:
+        return None
+    label = "two-arm" if before == 2 else "one-arm"
+    return path.with_name(f"{path.stem}.{label}{path.suffix}")
 
 
 def _camera_names(embodiment_config: Any) -> list[str]:
@@ -566,6 +594,7 @@ def save(mapping: dict[str, Any], path: pathlib.Path, account: credentials.Crede
         embodiment,
     )
     old = _read_existing(path)
+    kept_file = kept_copy(path, old, mapping)
     if old.get("body", config.BODY_NAMES[0]) != mapping["body"]:
         old = {}
     kept = {key: value for key, value in old.items() if key in config.APP_KEYS and key not in PAGE_KEYS}
@@ -593,9 +622,18 @@ def save(mapping: dict[str, Any], path: pathlib.Path, account: credentials.Crede
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    if kept_file is not None:
+        shutil.copy2(path, kept_file)
+        _log.info("setup: kept the file %s named before as %s (a different number of arms)", path, kept_file)
     os.replace(tmp, path)
     _log.info("setup: wrote %s; robot %s (%s) on %s", path, robot["id"], robot.get("name"), account.platform_url)
-    return Saved(text=text, robot=robot, platform=account.platform_url, live_missing=live_missing)
+    return Saved(
+        text=text,
+        robot=robot,
+        platform=account.platform_url,
+        live_missing=live_missing,
+        kept=None if kept_file is None else str(kept_file),
+    )
 
 
 def prefill(raw: dict[str, Any], body: str, roles: tuple[str, ...]) -> dict[str, Any]:
@@ -670,6 +708,21 @@ def parse_settings(text: Any, side: str) -> dict[str, Any]:
     return parsed
 
 
+def _picked_side(body: dict[str, Any]) -> str | None:
+    """The side of a one-arm SO-101 the pick names (`side`), or None for two arms.
+
+    @param body The pick's body.
+    @return `"left"` or `"right"`, or None.
+    @throws ValueError `side` is something else.
+    """
+    side = body.get("side")
+    if side in (None, "", "both", "two"):
+        return None
+    if side not in ("left", "right"):
+        raise ValueError(f"'side' must be left or right (or absent for two arms), not {side!r}")
+    return str(side)
+
+
 def _pick_reply(robot: setup_session.Robot, rows: dict[str, Any]) -> dict[str, Any]:
     """The pick's reply; `cameras` is each role with its kind and the labels the page shows (camera_roles())."""
     return {
@@ -678,7 +731,34 @@ def _pick_reply(robot: setup_session.Robot, rows: dict[str, Any]) -> dict[str, A
         "prefill": rows,
         "joints": list(kinematics.arm_layout(robot.ik_arm).joints),
         "reach": setup_session.reaches(robot),
+        "sides": list(robot.sides),
+        "camera_roles": list(wizard_roles(robot)),
+        "required_roles": list(required_roles(robot)),
     }
+
+
+def wizard_roles(robot: setup_session.Robot) -> tuple[str, ...]:
+    """The camera roles the page asks for: every role of the wire, less the missing arm's wrist on a one-arm SO-101.
+
+    @param robot The robot picked.
+    @return The roles, in the wire's order.
+    """
+    if robot.side is None:
+        return robot.roles
+    missing = single_arm.WRIST_NAMES[single_arm.other(robot.side)]
+    return tuple(role for role in robot.roles if role not in missing)
+
+
+def required_roles(robot: setup_session.Robot) -> tuple[str, ...]:
+    """The camera roles Save needs a camera for.
+
+    Every role on two arms; on a one-arm SO-101 every role the page asks for (#wizard_roles): the one arm's wrist and
+    the fixed camera, the two cameras the model answers one arm with (`robots.single_arm.check_cameras`).
+
+    @param robot The robot picked.
+    @return The roles.
+    """
+    return wizard_roles(robot)
 
 
 def _embodiment_note(body: dict[str, Any], embodiment: Embodiment, reused: bool) -> str | None:
@@ -750,6 +830,7 @@ class SetupServer:
         ask_embodiments: Callable[[], list[Embodiment]] | None = None,
         add_embodiment: Callable[[str, dict[str, Any]], Embodiment] | None = None,
         ask_training_data: Callable[[str], dict[str, Any]] | None = None,
+        ask_one_arm: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Any] = time.sleep,
     ) -> None:
@@ -776,6 +857,8 @@ class SetupServer:
         @param ask_embodiments The account's own embodiments.
         @param add_embodiment Registers an embodiment on the account, `(name, config) -> Embodiment`.
         @param ask_training_data Where one of the account's fine-tunes' training data is.
+        @param ask_one_arm Whether the account's platform offers a one-arm SO-101 (`robots.single_arm.offered`, its
+            `GET /v1/meta`); raises OSError or ValueError when it cannot be asked.
         @param clock The session's monotonic clock; tests pass one that moves only when slept on.
         @param sleep The powered checks' sleep; tests pass one that does not wait.
         """
@@ -797,6 +880,8 @@ class SetupServer:
         self._add_embodiment = add_embodiment or (
             lambda name, wire: account_client(account).add_embodiment(name, wire)
         )
+        self._ask_one_arm = ask_one_arm or (lambda: single_arm.offered(account.platform_url))
+        self._one_arm: bool | None = None
         self._ask_training_data = ask_training_data or (
             lambda model: fine_tuning.training_data(model, api_key=account.api_key)
         )
@@ -867,6 +952,22 @@ class SetupServer:
                 _log.exception("setup: reading the arms failed")
                 self.reader_error = f"{type(exc).__name__}: {exc}"
 
+    def one_arm_offered(self) -> bool:
+        """Whether the account's platform offers a one-arm SO-101 (`PLATFORM_SO101_ONE_ARM`).
+
+        Asked once: an answer is kept for the session, and a platform that could not be asked reads as not offering
+        it, asked again on the next call.
+
+        @return True when the platform's `GET /v1/meta` says `so101_one_arm` is on.
+        """
+        if self._one_arm is None:
+            try:
+                self._one_arm = self._ask_one_arm()
+            except (OSError, ValueError) as exc:
+                _log.warning("setup: could not ask %s whether it offers one arm: %s", self.account.platform_url, exc)
+                return False
+        return self._one_arm
+
     def state(self) -> dict[str, Any]:
         """What `/api/state` answers.
 
@@ -891,6 +992,10 @@ class SetupServer:
             "config_path": str(self.config_path),
             "exists": self.config_path.is_file(),
             "existing_body": self.existing.get("body", config.BODY_NAMES[0]) if self.existing else None,
+            # A one-arm file's side (`follower_l` or `follower_r` alone), so How many arms? opens on it; "" for two.
+            "existing_side": _one_side(self.existing),
+            # Whether the page asks How many arms? on an SO-101: the platform offers one arm (one_arm_offered()).
+            "one_arm": self.one_arm_offered(),
             "existing_embodiment": self.existing.get("embodiment")
             or _section(self.existing, "custom").get("embodiment"),
             "existing_driver": _section(self.existing, "custom").get("driver"),
@@ -996,7 +1101,13 @@ class SetupServer:
             embodiment, reused = self._picked_embodiment(body, so101.ARM.ik)
             note = _embodiment_note(body, embodiment, reused)
             robot = setup_session.so101_robot(files, embodiment.name)
-            robot = dataclasses.replace(robot, embodiment_id=embodiment.id)
+            side = _picked_side(body)
+            if side is not None and not self.one_arm_offered():
+                raise ValueError(
+                    f"{self.account.platform_url} does not offer a one-arm SO-101 yet ({single_arm.OFFERED_FIELD} is "
+                    f"off in its /v1/meta, {single_arm.OFFERED_SWITCH}): pick Two arms"
+                )
+            robot = dataclasses.replace(robot, embodiment_id=embodiment.id, side=side)
         else:
             robot = _our_robot(_text(body, "body"))
         self.cameras.release()
@@ -1005,7 +1116,7 @@ class SetupServer:
             self._fetch_training_data(robot)
         else:
             self.dataset_keys = self.dataset.guess_keys(setup_cameras.camera_roles(robot.roles))
-        reply = _pick_reply(robot, prefill(self.existing, robot.body, robot.roles))
+        reply = _pick_reply(robot, prefill(self.existing, robot.body, wizard_roles(robot)))
         return {**reply, "reused": reused, "embodiment_note": note}
 
     def _fetch_training_data(self, robot: setup_session.Robot) -> None:
@@ -1484,8 +1595,8 @@ class SetupServer:
         """
         robot = self._robot()
         session = self.session
-        if set(session.assigned) != {"left", "right"}:
-            raise ValueError("find both arms before saving")
+        if set(session.assigned) != set(robot.sides):
+            raise ValueError("find both arms before saving" if robot.side is None else "find the arm before saving")
         if not session.home:
             raise ValueError("set the home pose before saving")
         arms = {
@@ -1495,7 +1606,7 @@ class SetupServer:
                 "home": session.home[side],
                 "reach": session.reach_area(side),
             }
-            for side in ("left", "right")
+            for side in robot.sides
         }
         assert robot.embodiment_id is not None, "robot_choices() and choose() set it"
         mapping = build_config(robot, arms, self._camera_rows(body))
@@ -1525,8 +1636,17 @@ class SetupServer:
             raise ValueError("'cameras' must be a list of objects")
         checked = [_camera_row(row, i) for i, row in enumerate(rows)]
         names = [row["name"] for row in checked]
-        if sorted(names) != sorted(robot.roles):
-            raise ValueError(f"give each camera role exactly once: {list(robot.roles)}, got {names}")
+        if robot.side is None:
+            if sorted(names) != sorted(robot.roles):
+                raise ValueError(f"give each camera role exactly once: {list(robot.roles)}, got {names}")
+            return checked
+        allowed, needed = wizard_roles(robot), required_roles(robot)
+        if len(set(names)) != len(names) or any(name not in allowed for name in names):
+            raise ValueError(f"give each camera role at most once, among {list(allowed)}; got {names}")
+        if any(role not in names for role in needed):
+            raise ValueError(
+                f"a one-arm robot needs its wrist camera and a camera over the table, {list(needed)}; got {names}"
+            )
         return checked
 
     def _references(self, robot: setup_session.Robot | None) -> dict[str, Any]:
@@ -1811,6 +1931,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     "robot": {key: saved.robot.get(key) for key in ("id", "name", "embodiment")},
                     "platform": saved.platform,
                     "live_missing": list(saved.live_missing),
+                    "kept": saved.kept,
                 }
             elif route == "/api/exit":
                 self._reply_json(200, {"ok": True})
@@ -2288,6 +2409,16 @@ def _camera_row(row: dict[str, Any], index: int) -> dict[str, Any]:
         "fps": _whole(row, "fps", f"{where}.fps"),
         "rotate": _whole(row, "rotate", f"{where}.rotate", minimum=0),
     }
+
+
+def _one_side(existing: dict[str, Any] | None) -> str:
+    """The side a one-arm station file names, for How many arms? to open on.
+
+    @param existing The station file as read, or None when there is none.
+    @return `left` or `right` when the file names `follower_l` or `follower_r` alone, else "".
+    """
+    sides = [side for side, key in (("left", "follower_l"), ("right", "follower_r")) if key in (existing or {})]
+    return sides[0] if len(sides) == 1 else ""
 
 
 def _section(raw: dict[str, Any], key: str) -> dict[str, Any]:

@@ -157,6 +157,14 @@ KEY_PER_SITE = (
     "another site, mistyped or revoked"
 )
 
+# How a key refused `over_cap` ends instead: the key is fine and on the right site; the account's monthly budget cap
+# paused it. The same words as the gateway's help for `over_cap` (`shared/contracts/envelope.py`).
+OVER_CAP = (
+    "the account's spending this month has passed its monthly budget cap, so its API keys are paused; raise the "
+    "budget cap on the platform's Billing page, or wait for the next month, and the keys work again within about "
+    "two minutes"
+)
+
 
 def describe_url(url: str, env: Mapping[str, str] | None = None) -> str:
     """Says where a URL the client called came from, for the message of an authentication failure.

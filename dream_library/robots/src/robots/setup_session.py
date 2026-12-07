@@ -104,6 +104,8 @@ class Robot:
     - calibration_files: An SO-101's LeRobot calibration files; each arm opens with the one its servos hold.
     - embodiment_id: The platform's id of its embodiment, what Save registers the robot as: #EMBODIMENTS for ours,
       the account embodiment's `emb_` id for an SO-101 or a robot of your own; None until that is picked.
+    - side: On a one-arm SO-101, the side the one arm is mounted on (`left` or `right`); the station stands in for
+      the other (`robots.single_arm`). None: two arms.
     """
 
     body: str
@@ -116,6 +118,12 @@ class Robot:
     custom: config.CustomConfig | None = None
     calibration_files: tuple[str, ...] = ()
     embodiment_id: str | None = None
+    side: str | None = None
+
+    @property
+    def sides(self) -> tuple[str, ...]:
+        """The arms this robot has: both, or the one `side` names (a one-arm SO-101, `robots.single_arm`)."""
+        return ("left", "right") if self.side is None else (self.side,)
 
 
 ## The platform's embodiment each of our bodies registers as (`POST /v1/robots`) and its fine-tunes are trained on.
@@ -854,6 +862,10 @@ class Session:
         with self.lock:
             self._rebase()
 
+    def _sides(self) -> tuple[str, ...]:
+        """The arms the robot picked has (`Robot.sides`); both before a pick."""
+        return ("left", "right") if self.robot is None else self.robot.sides
+
     def _rebase(self) -> None:
         """Every open device's reading now is the wiggle's baseline, and no device has moved since."""
         self._baseline = self.bank.latest()
@@ -893,7 +905,7 @@ class Session:
                     )
                     self.crossed.append(crossed)
             self._rebase()
-            done = set(self.assigned) == {"left", "right"}
+            done = set(self.assigned) == set(robot.sides)
             if done:
                 self._reopen_both(robot)
             return {"assigned": dict(self.assigned), "crossed": crossed, "done": done}
@@ -940,7 +952,7 @@ class Session:
             self.assigned[s]: arm_config(
                 robot, self.devices[self.assigned[s]]["open"], self.arm_settings(s, limp=True), s, rest
             )
-            for s in ("left", "right")
+            for s in robot.sides
         }
         sides = {device: s for s, device in self.assigned.items()}
         failed = [
@@ -952,7 +964,7 @@ class Session:
             raise ValueError(" ".join(failed))
         if robot.body == config.CUSTOM_BODY:
             reported = self.bank.gripper_deg()
-            silent = any(reported[self.assigned[s]] is None for s in ("left", "right"))
+            silent = any(reported[self.assigned[s]] is None for s in robot.sides)
             self.gripper_skipped = GRIPPER_SKIPPED if silent else None
 
     def set_home(self) -> dict[str, Any]:
@@ -1125,11 +1137,11 @@ class Session:
         body = self._require_robot().body
         if body in GRIPPER_READ_RANGE_DEG:
             closed_deg, open_deg = GRIPPER_READ_RANGE_DEG[body]
-            grips = {side: latest[self.assigned[side]].gripper for side in ("left", "right")}
+            grips = {side: latest[self.assigned[side]].gripper for side in self._sides()}
             return {side: closed_deg + grip * (open_deg - closed_deg) for side, grip in grips.items()}
         reported = self.bank.gripper_deg()
         angles: dict[str, float] = {}
-        for side in ("left", "right"):
+        for side in self._sides():
             deg = reported[self.assigned[side]]
             if deg is None:
                 raise ValueError(f"the {side} arm's driver reports no gripper motor angle now: gripper_deg() was None")
@@ -1213,12 +1225,12 @@ class Session:
         if not self._measures_gripper():
             return None
         ends: dict[str, Any] = {}
-        for side in ("left", "right"):
+        for side in self._sides():
             try:
                 ends[side] = self.gripper_ends(side)
             except ValueError as exc:
                 ends[side] = {"error": str(exc)}
-        return {"recorded": {side: dict(self.gripper[side]) for side in ("left", "right")}, "ends": ends}
+        return {"recorded": {side: dict(self.gripper[side]) for side in self._sides()}, "ends": ends}
 
     def _require_open(self, latest: dict[str, Reading]) -> None:
         """A ValueError while an arm is not open, with why it last failed to open or read (the bank's #errors), which
@@ -1226,7 +1238,7 @@ class Session:
 
         @param latest The bank's last readings.
         """
-        for side in ("left", "right"):
+        for side in self._sides():
             device = self.assigned.get(side)
             if device not in latest:
                 why = self.bank.errors.get(device) if device is not None else None
@@ -1246,7 +1258,7 @@ class Session:
         with self.lock:
             latest = self.bank.latest()
             self._require_open(latest)
-            return {side: latest[self.assigned[side]].joints.copy() for side in ("left", "right")}
+            return {side: latest[self.assigned[side]].joints.copy() for side in self._sides()}
 
     @property
     def powered(self) -> bool:
@@ -1276,7 +1288,7 @@ class Session:
                 side: arm_config(
                     robot, self.devices[self.assigned[side]]["open"], self.arm_settings(side), side, self.home[side]
                 )
-                for side in ("left", "right")
+                for side in robot.sides
             }
             arms: dict[str, Any] = dict(self._motion_arms)
             dead = sorted(side for side, arm in arms.items() if not arm.is_alive())
@@ -1561,14 +1573,14 @@ class Session:
         if self.robot is None or not reaches(self.robot):
             return None
         if self.painting and not self._bases:
-            self._bases = {side: self._base(side) for side in ("left", "right")}
+            self._bases = {side: self._base(side) for side in self._sides()}
         return {
             "painting": self.painting,
             "skipped": self.reach_skipped,
             "radius_m": client_ik.REACH_RADIUS_M,
             "grid_m": REACH_GRID_M,
             "min_area_m2": REACH_MIN_AREA_M2,
-            "points": {side: _metres(self.reach[side]) for side in ("left", "right")},
+            "points": {side: _metres(self.reach[side]) for side in self._sides()},
             "hands": dict(self._hands) if self.painting else {},
             "bases": dict(self._bases),
             "error": self._reach_error,

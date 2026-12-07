@@ -1,5 +1,5 @@
-// Runs the setup page's own script (src/robots/setup_wizard.js) under node on a stub page, for
-// tests/test_setup_wizard.py.
+// Runs the setup page's own script (src/robots/setup_wizard.js, or the redesigned page's setup_wizard_v2.js with
+// "script": "setup_wizard_v2.js") under node on a stub page, for tests/test_setup_wizard.py.
 //
 //   node tests/setup_page.mjs scenario.json
 //
@@ -77,6 +77,7 @@ class FakeElement extends FakeNode {
   remove() {}
   scrollIntoView() {}
   showModal() { this.open = true; }
+  focus() {}
   close() { this.open = false; }
   // The page's static markup is not here: a selector answers an empty element of its own, the same one each time.
   querySelector(selector) { return (this.found[selector] ||= new FakeElement("div")); }
@@ -87,8 +88,21 @@ function descendants(node) {
   return node.kids.filter((kid) => kid instanceof FakeElement).flatMap((kid) => [kid, ...descendants(kid)]);
 }
 
-// `tag`, `.class`, `[attr]` and `[attr="value"]`, joined: the selectors the page's querySelectorAll calls use.
+// `tag`, `.class`, `[attr]` and `[attr="value"]`, joined, plus `#id`, `#id <one of those>` (inside that element) and
+// a comma list of any of them: the selectors the pages' querySelectorAll calls use.
 function matcher(selector) {
+  const alternatives = selector.split(",").map((part) => part.trim());
+  if (alternatives.length > 1) {
+    const each = alternatives.map(matcher);
+    return (node) => each.some((match) => match(node));
+  }
+  const inside = /^#([\w-]+)\s+(.+)$/.exec(selector);
+  if (inside) {
+    const match = matcher(inside[2]);
+    return (node) => match(node) && descendants(globalThis.document.getElementById(inside[1])).includes(node);
+  }
+  const id = /^#([\w-]+)$/.exec(selector);
+  if (id) return (node) => node.id === id[1];
   const m = /^(\w+)?(?:\.([\w-]+))?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
   if (!m) throw new Error(`stub page: no selector ${selector}`);
   const [, tag, cls, attr, value] = m;
@@ -117,6 +131,8 @@ globalThis.pageTimers = {
   clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
 };
 globalThis.requestAnimationFrame = (fn) => fn();
+// The redesigned page watches its steps' classes to keep each button's aria-pressed in step; nothing changes here.
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
 
 const requests = [];
 // The running wizard's answers, read whole before the page sees them, and those still on their way.
@@ -142,16 +158,21 @@ globalThis.fetch = async (where, init = { method: "GET" }) => {
 };
 
 const here = path.dirname(url.fileURLToPath(import.meta.url));
-const source = fs.readFileSync(path.join(here, "..", "src", "robots", "setup_wizard.js"), "utf8");
-const viewer = 'import { ArmView, MARKER_ROOM, UrdfView, folderFiles, unzip } from "/setup_viewer.js";';
-if (!source.includes(viewer)) throw new Error("setup_wizard.js no longer imports the 3D view as this stub expects");
+const script = scenario.script ?? "setup_wizard.js";
+const source = fs.readFileSync(path.join(here, "..", "src", "robots", script), "utf8");
+// Each page's import of the 3D view: the redesigned page's also takes cadNavigation.
+const viewer = [
+  'import { ArmView, MARKER_ROOM, UrdfView, folderFiles, unzip } from "/setup_viewer.js";',
+  'import { ArmView, MARKER_ROOM, UrdfView, cadNavigation, folderFiles, unzip } from "/setup_viewer.js";',
+].find((line) => source.includes(line));
+if (!viewer) throw new Error(`${script} no longer imports the 3D view as this stub expects`);
 const after = (scenario.after ?? []).map((step) => (Array.isArray(step) || typeof step === "object" ? step : [step]));
 const called = [scenario.call, ...after.filter(Array.isArray).map(([name]) => name)].filter(Boolean);
 // The 3D views draw nothing here: each takes the calls the page makes and does nothing.
 const view = "const { setTimeout, clearTimeout } = globalThis.pageTimers;\nconst MARKER_ROOM = null;\nclass ArmView { async load() {} aim() {} label() {} live() {} highlight() {} mark() {} }\n"
   + "class UrdfView extends ArmView { async tree() { return { shown: [], plain: [], missing: [] }; } paint() {} setMarker() {} }\n"
   + "const unzip = () => new Map(Object.entries(globalThis.zipped).map(([p, t]) => [p, async () => new TextEncoder().encode(t)]));\n"
-  + "const folderFiles = async () => unzip();";
+  + "const folderFiles = async () => unzip();\nconst cadNavigation = () => {};";
 globalThis.zipped = scenario.zip ?? {};
 const page = `${source.replace(viewer, view)}\nexport { S, ${[...new Set(called)].join(", ")} };\n`;
 const loaded = await import(`data:text/javascript;base64,${Buffer.from(page).toString("base64")}`);

@@ -737,3 +737,12 @@ def no_ik_compile_left_running() -> Iterator[None]:
     for thread in threading.enumerate():
         if thread.name == "dream-client-ik-traj-warmup":
             thread.join()
+
+
+@pytest.fixture(autouse=True)
+def one_arm_offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every platform a test meets offers a one-arm SO-101 (`robots.single_arm.offered`), so no test asks a real one;
+    the tests of the switch itself set it otherwise."""
+    from robots import single_arm
+
+    monkeypatch.setattr(single_arm, "offered", lambda platform_url: True)

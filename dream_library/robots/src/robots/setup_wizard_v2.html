@@ -118,12 +118,21 @@
         <h3 class="ico ico-calib">Calibration</h3>
         <p class="help" id="calibHelp"></p>
         <div id="so101" class="hidden">
+          <div id="so101Arms">
+            <p class="field">How many arms?</p>
+            <div class="sidepicks" role="group" aria-label="How many arms">
+              <button class="sidepick on" data-side="" aria-pressed="true">Two arms</button>
+              <button class="sidepick" data-side="left" aria-pressed="false">One arm, on the left</button>
+              <button class="sidepick" data-side="right" aria-pressed="false">One arm, on the right</button>
+            </div>
+            <p class="note hidden" id="so101OneNote">Dream-1 is built for two arms and three cameras, so expect lower performance with one. One arm needs two cameras, its wrist camera and a camera over the table, and runs on dreamlabs/dream-1-beta.</p>
+          </div>
           <div class="so101check hidden" id="so101Check"><span id="so101CheckText" aria-live="polite"></span><button class="linkish accent" id="so101CheckAgain">Check again</button></div>
           <div class="devices" id="so101Files"></div>
           <p class="lookbox hidden" id="so101None">Setup looked in <code id="so101Dir"></code> and found none. Run LeRobot's calibration on each arm, then <button class="linkish accent" id="so101Look">look again</button>, or point to the files below.</p>
           <div class="row c2">
-            <div><label class="field" for="so101Left">Left arm file</label><div class="typed"><input id="so101Left" placeholder=".../so101_follower/left.json"><button id="so101LeftAdd">Add</button></div></div>
-            <div><label class="field" for="so101Right">Right arm file</label><div class="typed"><input id="so101Right" placeholder=".../so101_follower/right.json"><button id="so101RightAdd">Add</button></div></div>
+            <div id="so101LeftBox"><label class="field" for="so101Left">Left arm file</label><div class="typed"><input id="so101Left" placeholder=".../so101_follower/left.json"><button id="so101LeftAdd">Add</button></div></div>
+            <div id="so101RightBox"><label class="field" for="so101Right">Right arm file</label><div class="typed"><input id="so101Right" placeholder=".../so101_follower/right.json"><button id="so101RightAdd">Add</button></div></div>
           </div>
           <details class="more"><summary>Which files to choose</summary>
           <p class="note">Choose the files you recorded your data with. <code>lerobot-calibrate</code> writes one file per arm. Each arm must match one of these files. If an arm doesn't match, setup won't use it, because your data and your arm would describe different poses.</p>
@@ -194,7 +203,7 @@
       <div class="subcard" id="adaptersCard">
         <div class="cardhead"><h3 class="num">Find adapters</h3><span class="note hidden" id="untickNote">Uncheck anything that isn't part of the robot.</span></div>
         <div class="release" id="findBox">
-          <p class="help">Plug both arms' USB adapters into this computer and turn on the arms.</p>
+          <p class="help" id="findHelp">Plug both arms' USB adapters into this computer and turn on the arms.</p>
           <div class="actions"><button class="primary" id="findAdapters">Find adapters</button></div>
         </div>
         <div id="adapterList" class="col hidden" style="gap: 12px">
@@ -312,7 +321,7 @@
         <p class="note">The drawing shows your arms as your driver reads them. If it doesn't match your real arms, a joint's zero, direction, or units is wrong. Fix that before you continue. Drag a drawing to turn it, right-drag to move it, and scroll to zoom.</p>
         <div id="gripBox" class="ask hidden">
           <p class="lead">Gripper range</p>
-          <p class="help" id="gripHelp">The grippers are relaxed too. Open both grippers all the way by hand, then click Record open. Close both all the way, then click Record closed.<span id="gripStop"> Each gripper then stops just short of its limit, so the motor never pushes against it.</span></p>
+          <p class="help" id="gripHelp"><span id="gripWords">The grippers are relaxed too. Open both grippers all the way by hand, then click Record open. Close both all the way, then click Record closed.</span><span id="gripStop"> Each gripper then stops just short of its limit, so the motor never pushes against it.</span></p>
           <div class="actions" id="gripActions"><button id="gripOpen">Record open</button><button id="gripClosed">Record closed</button></div>
           <p class="note" id="gripNote"></p>
         </div>
@@ -330,11 +339,11 @@
       <p class="lead">Move each hand across the whole area it should work in.</p>
       <p class="help">Paint one solid area in front of each arm. Stop short of your camera mount so it stays outside the area. Dream-1 keeps the hand's targets inside this area. If an arm still heads past the edge, it stops there for the rest of that move.</p>
       <div class="pair">
-        <div>
+        <div id="reachCol-left">
           <div class="reachhead"><b>Left arm</b><span class="note" id="reachArea-left"></span><button id="reachClear-left">Clear</button></div>
           <div class="reachmap"><canvas id="reachCanvas-left" role="img" aria-label="The left arm's reach area, seen from above"></canvas><span class="hand hidden" id="reachHand-left"></span></div>
         </div>
-        <div>
+        <div id="reachCol-right">
           <div class="reachhead"><b>Right arm</b><span class="note" id="reachArea-right"></span><button id="reachClear-right">Clear</button></div>
           <div class="reachmap"><canvas id="reachCanvas-right" role="img" aria-label="The right arm's reach area, seen from above"></canvas><span class="hand hidden" id="reachHand-right"></span></div>
         </div>
@@ -355,8 +364,8 @@
         <p class="lead">Test that the joints move correctly.</p>
         <p class="help">The arms move slowly under power: first each joint a little, then each hand. Watch that the real arms move the same way as the drawings.</p>
         <div class="pair">
-          <div class="col" style="gap: 12px"><div class="view" id="powerViewLeft"></div><div class="results" id="resultsLeft"></div></div>
-          <div class="col" style="gap: 12px"><div class="view" id="powerViewRight"></div><div class="results" id="resultsRight"></div></div>
+          <div class="col" style="gap: 12px" id="powerCol-left"><div class="view" id="powerViewLeft"></div><div class="results" id="resultsLeft"></div></div>
+          <div class="col" style="gap: 12px" id="powerCol-right"><div class="view" id="powerViewRight"></div><div class="results" id="resultsRight"></div></div>
         </div>
         <div id="motionBanner" class="banner hidden" role="status"></div>
         <div id="motionCause" class="cause hidden">

@@ -1650,3 +1650,97 @@ def test_pad_holds_for_tick_and_continues_the_motion_for_traj() -> None:
     )
     assert np.array_equal(moved[: n - skip], poses[skip:])
     assert np.allclose(moved[n - skip :, :3, 3], np.arange(n, n + skip)[:, None] * step)
+
+
+## One SO-101 arm and its cameras, as a one-arm body names them (`dream.client_ik.body_sides`): one side's joints,
+## gripper, hand pose and grip, a scene camera and that side's wrist camera.
+def one_arm_so101_body(side: str) -> dict[str, Any]:
+    """A one-arm SO-101's body: the parts of `side` alone, the scene camera and that side's wrist."""
+    parts = [("arm", 6), ("gripper", 1), ("eef_xyz", 3), ("eef_rot6", 6), ("grip", 1)]
+    state, start = {}, 0
+    for part, width in parts:
+        state[f"{side}_{part}"] = [start, start + width]
+        start += width
+    cameras = ("scene", client_ik.WRIST_ROLE[side])
+    return {"state": state, "action": dict(state), "video": {role: f"observation.images.{role}" for role in cameras}}
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_one_so101_arm_sends_and_gets_its_own_side_alone_on_a_model_trained_on_yam_arms(
+    server: FakeDreamAPI, connection: dict[str, Any], side: str
+) -> None:
+    """A body whose state names one side is a one-arm robot: the client solves that arm alone, sends its joints as
+    YAM's zeros, its hand pose and grip, the scene camera under the model's role and that side's wrist, nothing of
+    the other side, and returns that side's chunk alone from a reply that answers it alone (robots #700's shape)."""
+    from dream_ik.decode import mat_to_rot6d
+
+    keys = {**connection, "checkpoint": BASE, "embodiment": one_arm_so101_body(side)}
+    with ik_client(keys, "so101_faas") as client:
+        solver = client._ik._solver
+        assert tuple(solver.sides) == (side,)
+        lo, hi = solver.side_lo[0], solver.side_hi[0]
+        t = np.arange(ROWS) / HZ
+        center = np.clip(solver.side_rest[0], lo + 0.15 * (hi - lo), hi - 0.15 * (hi - lo))
+        path = center + np.minimum(0.04 * (hi - lo), 0.1) * np.sin(np.pi * t[:, None])  # [ROWS, dof]
+        poses = np.stack([solver.fk(path[row], side) for row in range(ROWS)])
+        grip = np.linspace(0.0, 1.0, ROWS)
+        reply = {
+            "per_key": {
+                f"action.{side}_eef_xyz": poses[:, :3, 3].tolist(),
+                f"action.{side}_eef_rot6": mat_to_rot6d(poses[:, :3, :3]).tolist(),
+                f"action.{side}_grip": grip.tolist(),
+                f"action.{side}_arm": None,
+            }
+        }
+        serve_actions(server, lambda: reply)
+        observation: dict[str, Any] = {
+            f"state.{side}_arm": path[0, free_joints("so101_faas", side)],
+            f"state.{side}_grip": np.array([0.4]),
+            "video.scene": [FRAME_B64],
+            f"video.{client_ik.WRIST_ROLE[side]}": [FRAME_B64],
+            "prompt": "pick up the bottle",
+        }
+        action = client.get_action(observation)
+
+    sent = server.requests[0].body["observation"]
+    other = "left" if side == "right" else "right"
+    assert not [key for key in sent if key.startswith(f"state.{other}_")], "nothing of the arm the body lacks"
+    assert sorted(key for key in sent if key.startswith("video.")) == sorted(
+        ["video.overhead", f"video.{client_ik.WRIST_ROLE[side]}"]
+    )
+    assert sent[f"state.{side}_arm"] == [0.0] * 6 and sent[f"state.{side}_gripper"] == pytest.approx([0.4])
+    assert np.allclose(sent[f"state.{side}_eef_xyz"], poses[0, :3, 3], atol=1e-6)
+    assert sent["embodiment"] == "other_embodiment"
+    assert SIDES[other] not in action and SIDES[side] in action
+    chunk = np.asarray(action[SIDES[side]])
+    assert chunk.shape[1] == len(free_joints("so101_faas", side)) + 1 and np.isfinite(chunk).all()
+
+
+def test_a_body_that_names_both_sides_or_neither_keeps_both_arms() -> None:
+    """Only a state that names exactly one side makes a one-arm robot; two sides, none, or no embodiment is two."""
+    both = ("right", "left")
+    assert client_ik.body_sides({"state": {"right_arm": [0, 6], "left_arm": [6, 12]}}, both) == both
+    assert client_ik.body_sides({"state": {"torso": [0, 3]}}, both) == both
+    assert client_ik.body_sides(None, both) == both
+    assert client_ik.body_sides({"state": {"left_arm": [0, 6], "left_grip": [6, 7]}}, both) == ("left",)
+
+
+def test_one_arm_fills_the_models_cameras_less_the_missing_wrist_and_still_refuses_a_missing_scene() -> None:
+    """A one-arm body fills the scene and its own wrist; it may not leave out the scene camera."""
+    model = ("overhead", "wrist_l", "wrist_r")
+    assert client_ik.camera_slots(("scene", "wrist_r"), model, BASE, ("right",)) == {
+        "scene": "overhead",
+        "wrist_r": "wrist_r",
+    }
+    with pytest.raises(dream.DreamConfigError, match="missing"):
+        client_ik.camera_slots(("wrist_r",), model, BASE, ("right",))
+    with pytest.raises(dream.DreamConfigError, match="missing"):
+        client_ik.camera_slots(("scene", "wrist_r"), model, BASE)
+
+
+def test_one_arm_is_refused_on_an_arm_not_yet_checked_with_one_arm(connection: dict[str, Any]) -> None:
+    """One arm runs on the arms `ONE_ARM_ARMS` lists (the SO-101) only: a one-sided body on another arm is a config
+    error at `policy` that names the list, before anything is sent."""
+    body = one_arm_so101_body("right")
+    with pytest.raises(dream.DreamConfigError, match="one arm runs on"):
+        ik_client({**connection, "checkpoint": BASE, "embodiment": body}, "metal")

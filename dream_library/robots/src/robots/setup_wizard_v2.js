@@ -19,12 +19,19 @@ const setKids = (node, key, kids) => {
   node.dataset.drawn = key;
   node.replaceChildren(...kids());
 };
-const SIDES = ["left", "right"];
+// Both sides, as the station names its arms; SIDES is the arms the picked robot has: both, or the one side of a
+// one-arm SO-101 (the pick reply's `sides`).
+const ALL_SIDES = ["left", "right"];
+let SIDES = ALL_SIDES;
+// The SO-101's arms as chosen before the pick ("How many arms?"): both, or the one side S.side names.
+const chosenSides = () => (S.side ? [S.side] : ALL_SIDES);
+// "both arms" / "the arm", for the words the page says about every arm the robot has.
+const theArms = () => (SIDES.length === 2 ? "both arms" : "the arm");
 
 const S = {
   state: null, step: 0, pick: null, robot: null, labels: null, prefill: null, scan: null, ticked: new Set(), opened: false,
   cams: {}, shots: [], dataset: null, status: null,
-  so101Files: [], so101Side: { left: null, right: null }, urdf: null, homeBusy: false, embodiments: null, finished: false, missedPolls: 0, gone: false,
+  so101Files: [], so101Side: { left: null, right: null }, side: "", urdf: null, homeBusy: false, embodiments: null, finished: false, missedPolls: 0, gone: false,
   reach: false, reachSpan: {}, way: "wizard",
 };
 // The 3D views: how the arm is drawn (GET /api/view), and both arms in the home step and in the powered checks.
@@ -122,10 +129,19 @@ function renderRobots() {
   const self = S.way === "self";
   $("custom").classList.toggle("hidden", self || S.pick !== "custom");
   $("so101").classList.toggle("hidden", self || S.pick !== "so101");
+  $("so101Arms").classList.toggle("hidden", !S.state?.one_arm);
+  for (const b of $("so101Arms").querySelectorAll("[data-side]")) {
+    const on = b.dataset.side === S.side;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  $("so101OneNote").classList.toggle("hidden", !S.side);
+  if (S.embodiments) renderEmbodimentCameras();
+  for (const side of ALL_SIDES) $(side === "left" ? "so101LeftBox" : "so101RightBox").classList.toggle("hidden", !chosenSides().includes(side));
   $("embodimentBox").classList.toggle("hidden", self || (S.pick !== "so101" && S.pick !== "custom"));
   $("newBox").classList.toggle("hidden", self || (S.pick !== "so101" && S.pick !== "custom") || $("embodiment").value !== NEW);
   $("pickActions").classList.toggle("hidden", self);
-  $("calibHelp").textContent = S.pick === "so101" ? "Setup reads each arm's LeRobot calibration files so joint angles match the trained arm."
+  $("calibHelp").textContent = S.pick === "so101" ? `Setup reads ${S.side ? "the arm's LeRobot calibration file" : "each arm's LeRobot calibration file"} so joint angles match the trained arm.`
     : "Zero each motor the way your robot's maker describes. Uncalibrated motors can jump during the power test.";
   $("selfBox").classList.toggle("hidden", !self || !picked || picked.off);
   renderSo101Files();
@@ -146,7 +162,7 @@ function stillNeeded(picked) {
       : S.armWay === "ours" ? ["an arm model", "armList"] : ["an arm model", "armUrdf"]);
   }
   if (own && !S.driver) needs.push(["your driver", "driverBox"]);
-  if (S.pick === "so101" && !(S.so101Side.left && S.so101Side.right)) needs.push(["a calibration file for each arm", "so101"]);
+  if (S.pick === "so101" && !chosenSides().every((side) => S.so101Side[side])) needs.push([S.side ? "a calibration file for the arm" : "a calibration file for each arm", "so101"]);
   if ((own || S.pick === "so101") && !$("embodiment").value) needs.push(["an embodiment", "embodimentBox"]);
   return needs;
 }
@@ -339,7 +355,9 @@ async function loadEmbodiments() {
 // The cameras the picked embodiment expects, as chips under it; the cameras step matches them to real ones.
 function renderEmbodimentCameras() {
   const picked = (S.embodiments || []).find((e) => e.name === $("embodiment").value);
-  $("embodimentCams").replaceChildren(...(picked && (picked.cameras || []).length ? ["Expects cameras", ...picked.cameras.map((name) => el("code", {}, name)),
+  // One SO-101 arm: the table camera and that arm's wrist, not the other wrist (the cameras step asks for those two).
+  const cams = ((picked && picked.cameras) || []).filter((name) => !(S.pick === "so101" && S.side && /^wrist_[lr]$/.test(name) && name !== `wrist_${S.side[0]}`));
+  $("embodimentCams").replaceChildren(...(cams.length ? ["Expects cameras", ...cams.map((name) => el("code", {}, name)),
     el("span", {}, `· You'll match them to real cameras in step ${$("step-2").querySelector(".step").textContent}.`)] : []));
 }
 
@@ -653,7 +671,7 @@ function renderSo101Files() {
       : el("span", { class: "muted" }, "No plugged-in arm holds this");
     return el("div", { class: "device sidefile" + (m && !m.valid ? " off" : "") },
       el("div", {}, el("div", { class: "name" }, file.path.split("/").pop()), el("div", { class: "sub2" }, fileWhen(file)), status),
-      m && !m.valid ? null : el("div", { class: "sidepicks" }, pickFor("left", file), pickFor("right", file)));
+      m && !m.valid ? null : el("div", { class: "sidepicks" }, ...chosenSides().map((side) => pickFor(side, file))));
   }));
   $("so101Files").classList.toggle("hidden", !S.so101Files.length);
   $("so101None").classList.toggle("hidden", !!S.so101Files.length);
@@ -662,10 +680,10 @@ function renderSo101Files() {
   $("so101CheckText").textContent = so101CheckLine();
 }
 
-// Whether both picked files are ones the check found on the plugged-in arms.
+// Whether every picked file (both, or the one arm's) is one the check found on the plugged-in arms.
 function bothMatched() {
   const matched = new Set(S.so101Match.files.filter((f) => f.matches.length).map((f) => f.path));
-  return SIDES.every((side) => matched.has(S.so101Side[side]));
+  return chosenSides().every((side) => matched.has(S.so101Side[side]));
 }
 
 // What the check found, in one line: how many files match the plugged-in arms, and any arm it could not read.
@@ -675,10 +693,12 @@ function so101CheckLine() {
   if (!m) return "";
   const matching = m.files.filter((f) => f.matches.length).length;
   const unread = m.adapters.filter((a) => a.error).map((a) => `Couldn't read ${a.label}: ${a.error}.`);
-  const found = !m.adapters.length ? "No SO-101 arm is plugged in, so no file could be checked. Plug in both arms and power them on."
-    : matching === 2 ? `These two files match the arms that are plugged in${bothMatched() ? ", and are ticked" : ""}. Find arms tells which is left and which is right.`
+  const one = !!S.side;
+  const found = !m.adapters.length ? `No SO-101 arm is plugged in, so no file could be checked. Plug in ${one ? "the arm" : "both arms"} and power ${one ? "it" : "them"} on.`
+    : one && matching === 1 ? `This file matches the arm that is plugged in${bothMatched() ? ", and is ticked" : ""}.`
+    : !one && matching === 2 ? `These two files match the arms that are plugged in${bothMatched() ? ", and are ticked" : ""}. Find arms tells which is left and which is right.`
     : matching ? `${matching} file${matching === 1 ? "" : "s"} match${matching === 1 ? "es" : ""} the arms that are plugged in.`
-    : "No file matches the arms that are plugged in. Calibrate each arm with lerobot-calibrate, then check again.";
+    : `No file matches the arms that are plugged in. Calibrate ${one ? "the arm" : "each arm"} with lerobot-calibrate, then check again.`;
   return [found, ...unread].join(" ");
 }
 
@@ -692,8 +712,9 @@ async function checkSo101() {
     S.so101Match = await api("GET", "/api/so101/match");
     const matching = S.so101Match.files.filter((f) => f.matches.length).map((f) => f.path);
     // A pick of a file that turned out to be no calibration is dropped: it can't be seen once its buttons go.
-    for (const side of SIDES) if (S.so101Match.files.some((f) => !f.valid && f.path === S.so101Side[side])) S.so101Side[side] = null;
-    if (matching.length === 2 && !S.so101Side.left && !S.so101Side.right) [S.so101Side.left, S.so101Side.right] = matching;
+    for (const side of ALL_SIDES) if (S.so101Match.files.some((f) => !f.valid && f.path === S.so101Side[side])) S.so101Side[side] = null;
+    if (!S.side && matching.length === 2 && !S.so101Side.left && !S.so101Side.right) [S.so101Side.left, S.so101Side.right] = matching;
+    if (S.side && matching.length === 1 && !S.so101Side[S.side]) S.so101Side[S.side] = matching[0];
   } catch (exc) {
     S.so101Match = null;
     $("pickErr").textContent = exc.message;
@@ -739,7 +760,7 @@ async function pickRobot() {
       const fresh = $("embodiment").value === NEW;  // registered by this pick, so the list is asked again after
       const which = { embodiment: fresh ? null : $("embodiment").value };
       const body = S.pick === "custom" ? { custom: { ik_arm: ownArm(), driver: S.driver, ...which } }
-        : S.pick === "so101" ? { body: S.pick, calibration: [...new Set([S.so101Side.left, S.so101Side.right])], ...which }
+        : S.pick === "so101" ? { body: S.pick, calibration: [...new Set(chosenSides().map((side) => S.so101Side[side]))], side: S.side || null, ...which }
         : { body: S.pick };
       reply = await api("POST", "/api/robot", body);
       if (fresh) S.embodiments = null;
@@ -755,7 +776,20 @@ async function pickRobot() {
 }
 
 function applyPick(reply) {
-  S.robot = reply.robot;
+  // A one-arm SO-101 has the one side, and the cameras of that arm's wrist and the table (the reply's `sides` and
+  // `camera_roles`); every step below reads SIDES and S.robot.roles.
+  SIDES = reply.sides || ALL_SIDES;
+  S.robot = { ...reply.robot, roles: reply.camera_roles || reply.robot.roles };
+  $("findHelp").textContent = SIDES.length === 1 ? "Plug the arm's USB adapter into this computer and turn on the arm."
+    : "Plug both arms' USB adapters into this computer and turn on the arms.";
+  for (const side of ALL_SIDES) {
+    const on = SIDES.includes(side);
+    for (const id of [side === "left" ? "homeViewLeft" : "homeViewRight", `reachCol-${side}`, `powerCol-${side}`]) $(id).classList.toggle("hidden", !on);
+  }
+  setText($("homeLead"), SIDES.length === 2 ? "Move each arm to its home pose." : "Move the arm to its home pose.");
+  setText($("gripWords"), SIDES.length === 2
+    ? "The grippers are relaxed too. Open both grippers all the way by hand, then click Record open. Close both all the way, then click Record closed."
+    : "The gripper is relaxed too. Open it all the way by hand, then click Record open. Close it all the way, then click Record closed.");
   S.reach = reply.reach;
   S.reachSpan = {};
   numberSteps();
@@ -814,12 +848,12 @@ async function resume(picked) {
     S.opened = true;
     showOpened();
   }
-  if (!(st.assigned.left && st.assigned.right)) return;
+  if (!SIDES.every((side) => st.assigned[side])) return;
   summary(1, armsLine(st.assigned));
   markRoles();
   if (!S.robot.roles.every((role) => st.cameras.open.includes(role))) { go(2); return; }
   summary(2, camsLine());
-  if (!st.home.left || gripperMissing(st.gripper).length) { go(3); return; }
+  if (!SIDES.every((side) => st.home[side]) || gripperMissing(st.gripper).length) { go(3); return; }
   summary(3, homeLine(st.home, st.gripper));
   S.homeSet = true;  // a page opened again past this step: the home was set by a click before
   if (!S.state.saved) { go(S.reach ? 4 : 5); return; }
@@ -851,7 +885,7 @@ async function scanArms() {
 }
 
 function showScanNote() {
-  $("scanNote").textContent = S.scan.arms.length ? "" : "No adapters found. Plug in both arms' adapters and turn on the arms.";
+  $("scanNote").textContent = S.scan.arms.length ? "" : SIDES.length === 2 ? "No adapters found. Plug in both arms' adapters and turn on the arms." : "No adapters found. Plug in the arm's adapter and turn on the arm.";
   $("scanNote").classList.toggle("hidden", !!S.scan.arms.length);
 }
 
@@ -936,7 +970,7 @@ function linkProblem(device) {
 function renderDevices(wiggle, assigned) {
   const rows = wiggle ? wiggle.devices : {};
   const opened = S.opened;
-  const arms = assigned && assigned.left && assigned.right ? Object.values(assigned) : null;
+  const arms = assigned && SIDES.every((side) => assigned[side]) ? Object.values(assigned) : null;
   $("devices").replaceChildren(...S.scan.arms.map((device) => {
     const live = rows[device.id];
     const notArm = arms && !arms.includes(device.id);
@@ -949,7 +983,7 @@ function renderDevices(wiggle, assigned) {
     const info = el("div", {},
       el("div", { class: "name" }, device.label),
       el("div", { class: "path" }, device.open),
-      notArm ? el("div", { class: "sub2" }, "Not an arm. Neither arm is on this port, so setup closed it and left it out of your robot.") : null,
+      notArm ? el("div", { class: "sub2" }, `Not an arm. ${SIDES.length === 2 ? "Neither arm is" : "Your arm isn't"} on this port, so setup closed it and left it out of your robot.`) : null,
       !notArm && opened && !live && !(S.openErrors || {})[device.id] && S.ticked.has(device.id) ? el("div", { class: "sub2" }, "Couldn't open this adapter.") : null,
       problem ? el("div", { class: "err" }, problem) : null,
       live && live.calibration ? el("div", { class: "sub2" }, `Motors match ${live.calibration}`) : null,
@@ -965,7 +999,7 @@ function renderDevices(wiggle, assigned) {
     const pill = side ? el("span", { class: "pill good" }, side === "left" ? "Left" : "Right") : null;
     return el("label", { class: "arow" + (live && live.moved ? " moved" : "") + (off ? " off" : "") }, box, info, pill);
   }));
-  $("swapSides").classList.toggle("hidden", !(assigned && assigned.left && assigned.right));
+  $("swapSides").classList.toggle("hidden", !(SIDES.length === 2 && assigned && assigned.left && assigned.right));
 }
 
 // Swap arms: both arms named as the other side and opened again with their own settings, in one request.
@@ -1016,8 +1050,8 @@ async function openArms() {
 // Connect arms' Continue waits again: after Start over, Switch gripper to MIT or a new robot, no arm is named any more.
 function armsNotFound() {
   $("armsDone").classList.add("hidden");
-  gate("armsDone", [["both arms found", "armsCard"]]);
-  $("armsDoneNeed").textContent = "";  // Continue itself is hidden until both arms are found
+  gate("armsDone", [[SIDES.length === 2 ? "both arms found" : "the arm found", "armsCard"]]);
+  $("armsDoneNeed").textContent = "";  // Continue itself is hidden until every arm is found
 }
 
 function showOpened() {
@@ -1036,7 +1070,8 @@ function showOpened() {
 
 async function lookAgain() {
   const go = await ask("Start over finding the arms?",
-    "Setup lets go of both arms and forgets which is left and which is right. You'll find the adapters and the arms again. Keep holding the arms or keep them on their stands.",
+    SIDES.length === 2 ? "Setup lets go of both arms and forgets which is left and which is right. You'll find the adapters and the arms again. Keep holding the arms or keep them on their stands."
+      : "Setup lets go of the arm. You'll find the adapter and the arm again. Keep holding the arm or keep it on its stand.",
     "Start over");
   if (!go) return;
   await guard("armsErr", async () => {
@@ -1063,7 +1098,7 @@ function renderWiggle(status) {
   if (!wiggle) return;
   const assigned = status.assigned;
   renderDevices(wiggle, assigned);
-  const done = assigned.left && assigned.right;
+  const done = SIDES.every((side) => assigned[side]);
   const key = JSON.stringify([wiggle.moved, wiggle.several, assigned]);
   if (key === S.askKey) return;
   S.askKey = key;
@@ -1074,7 +1109,7 @@ function renderWiggle(status) {
       .filter(([, mode]) => mode && mode !== "mit");
     ask.replaceChildren(wrong.length
       ? el("p", { class: "lead warn" }, wrong.map(([side, mode]) => `The ${side} arm's gripper motor is in ${mode} mode, so it won't move. The station drives motors in mit mode only.`).join(" "))
-      : el("p", { class: "lead found" }, "Both arms found"));
+      : el("p", { class: "lead found" }, SIDES.length === 2 ? "Both arms found" : "Arm found"));
     S.wrongGrippers = wrong.map(([side]) => assigned[side]);
     $("gripSwitch").classList.toggle("hidden", !(wrong.length && S.state.gripper_switch));
     $("armsDone").disabled = false;
@@ -1118,7 +1153,7 @@ async function showRule() {
     const all = named.length === Object.keys(rule.in_effect).length;
     const port = rule.by_port.length ? ` The ${rule.by_port.join(" and ")} adapter has no serial number, so it's named by its USB port. Keep it in that port.` : "";
     $("udevNote").textContent = ((all ? "" : "The arm names take effect at the next reboot. Reboot this computer before you run dreamcli robot up.") + port).trim();
-    const found = S.status && S.status.assigned.left && S.status.assigned.right;
+    const found = S.status && SIDES.every((side) => S.status.assigned[side]);
     $("udev").classList.toggle("hidden", !found || !S.opened);
   } catch (exc) { $("armsErr").textContent = exc.message; }
 }
@@ -1458,7 +1493,7 @@ function showHome() {
   }
   if (S.homeBusy) return;
   S.homeBusy = true;
-  armViews({ left: "homeViewLeft", right: "homeViewRight" }, { left: now.left.frame, right: now.right.frame })
+  armViews({ left: "homeViewLeft", right: "homeViewRight" }, Object.fromEntries(SIDES.map((side) => [side, now[side].frame])))
     .then((views) => { V.home = views; })
     .catch((exc) => { $("homeErr").textContent = exc.message; })
     .finally(() => { S.homeBusy = false; });
@@ -1481,7 +1516,7 @@ function drawing() {
   return V.drawing;
 }
 
-// Both arms drawn on dream's model, each framed on its pose in `frames`.
+// Each of the robot's arms drawn on dream's model, framed on its pose in `frames`.
 async function armViews(ids, frames) {
   const views = {};
   for (const side of SIDES) {
@@ -1524,14 +1559,14 @@ async function recordGripper(end) {
 
 function armsLine(assigned) {
   const label = (id) => (S.scan.arms.find((d) => d.id === id) || { label: id }).label;
-  return `Left: ${label(assigned.left)}. Right: ${label(assigned.right)}.`;
+  return SIDES.map((side) => `${side === "left" ? "Left" : "Right"}: ${label(assigned[side])}.`).join(" ");
 }
 function camsLine() { return S.robot.roles.map((role) => `${S.labels[role].label}: ${S.cams[role].value}`).join(". "); }
 function homeLine(home, gripper) {
   const fmt = (s) => S.joints.map((i) => home[s][i].toFixed(0)).join(", ");
   const ends = (s) => `${gripper.ends[s].gripper_closed_deg.toFixed(0)} to ${gripper.ends[s].gripper_open_deg.toFixed(0)}`;
-  const grips = gripper && gripper.ends ? ` Grippers: left ${ends("left")}, right ${ends("right")} degrees.` : "";
-  return `Home pose: left [${fmt("left")}], right [${fmt("right")}] degrees.${grips}`;
+  const grips = gripper && gripper.ends ? ` ${SIDES.length === 2 ? "Grippers" : "Gripper"}: ${SIDES.map((s) => `${s} ${ends(s)}`).join(", ")} degrees.` : "";
+  return `Home pose: ${SIDES.map((s) => `${s} [${fmt(s)}]`).join(", ")} degrees.${grips}`;
 }
 
 // A home joint past the model's range (POST /api/home's out_of_range), as one sentence: its reading, the range and
@@ -1577,7 +1612,7 @@ function renderReach(reach) {
   const least = Math.round(reach.min_area_m2 * 1e4);
   const enough = SIDES.every((side) => areaCm2(reach.points[side], reach) >= least);
   gate("reachDone", SIDES.filter((side) => areaCm2(reach.points[side], reach) < least).map((side) => [`${least} cm² for the ${side} arm`, `reachCanvas-${side}`]));
-  $("reachHint").textContent = enough ? "" : `Paint at least ${least} cm² for each arm to continue, or skip this step.`;
+  $("reachHint").textContent = enough ? "" : `Paint at least ${least} cm² for ${SIDES.length === 2 ? "each arm" : "the arm"} to continue, or skip this step.`;
   if (reach.error) $("reachWarn").textContent = `${reach.error}. You can still continue or skip this step.`;
 }
 
@@ -1652,7 +1687,7 @@ function drawReach(side, reach) {
 
 function reachLine(reach) {
   const one = (side) => (reach.points[side].length ? `${areaCm2(reach.points[side], reach).toLocaleString()} cm²` : "nothing");
-  return `Reach area: left arm ${one("left")}, right arm ${one("right")}.`;
+  return `Reach area: ${SIDES.map((side) => `${side} arm ${one(side)}`).join(", ")}.`;
 }
 
 // Step 5: the powered checks. Each drawing follows its arm's readings, the joint being nudged highlighted.
@@ -1661,7 +1696,7 @@ async function powerViews(now, nudging) {
   if (!V.power) {
     V.busy = true;
     try {
-      V.power = await armViews({ left: "powerViewLeft", right: "powerViewRight" }, { left: now.left.frame, right: now.right.frame });
+      V.power = await armViews({ left: "powerViewLeft", right: "powerViewRight" }, Object.fromEntries(SIDES.map((side) => [side, now[side].frame])));
     } catch (exc) { $("motionErr").textContent = exc.message; return; } finally { V.busy = false; }
   }
   for (const side of SIDES) {
@@ -1687,7 +1722,7 @@ function renderMotion(status) {
     for (const id of ["results", "resultsLeft", "resultsRight"]) setKids($(id), "", () => []);
     return;
   }
-  const groups = { hold: "Hold", nudge: "Joint", sweep: "Hand", watchdog: "Follow", limit: "Limit" };
+  const groups = { hold: "Hold", nudge: "Joint", sweep: "Hand", watchdog: "Follow", limit: "Limit", alarm: "Guard" };
   // Each arm's checks under its own drawing; a check of no one arm, and the notes, under both.
   const resultRow = (row, side) => el("div", { class: "result" },
     el("span", { class: row.finding.state === "pass" ? "ok" : "no", "aria-label": row.finding.state === "pass" ? "Passed" : "Failed" }, row.finding.state === "pass" ? "✓" : "!"),
@@ -1719,17 +1754,17 @@ function renderMotion(status) {
   const stuck = stillHoldingLine(status);
   const parked = Object.keys(status.parked);
   const end = running ? null
-    : parking ? ["banner bad", `${why}${PARKING}`]
+    : parking ? ["banner bad", `${why}${parkingLine()}`]
     : ending ? ["banner bad", `${motion.error ? why : ""}Ending the test. Stay clear for a moment.`]
     : stuck ? ["banner bad", `${stuck} Then click Start over in Connect arms.`]
     : Object.keys(status.off_failed).length ? ["banner bad", offFailedLine(status)]
     : lost.length
     ? ["banner bad", `The ${lost.join(" and ")} arm stopped responding under power. ${S.state.not_answering_help} Then click Start over in Connect arms.`]
-    : parked.length ? ["banner bad", `${motion.stop_cut ? `${STOP_CUT} ` : ""}${parkedLine(status)} Then click Start over in Connect arms.`]
+    : parked.length ? ["banner bad", `${motion.stop_cut ? `${stopCutLine()} ` : ""}${parkedLine(status)} Then click Start over in Connect arms.`]
     : {
-      done: ["banner good", `All checks passed. ${driven(status) ? "Both arms are holding at home." : limp}`],
+      done: ["banner good", `All checks passed. ${driven(status) ? (SIDES.length === 2 ? "Both arms are holding at home." : "The arm is holding at home.") : limp}`],
       failed: ["banner bad", failed],
-      stopped: ["banner", `Test stopped. ${driven(status) ? "Both arms are holding where they are." : limp}`],
+      stopped: ["banner", `Test stopped. ${driven(status) ? (SIDES.length === 2 ? "Both arms are holding where they are." : "The arm is holding where it is.") : limp}`],
     }[motion.state];
   banner.classList.toggle("hidden", !(end && end[1]));
   if (end && end[1]) { banner.className = end[0]; setText(banner, end[1]); }
@@ -1791,8 +1826,9 @@ function motionShortfall(motion) {
 async function save() {
   await busy([$("saveBtn")], () => guard("saveErr", async () => {
     const reply = await api("POST", "/api/save", { cameras: cameraRows() });
+    const kept = reply.kept ? ` The station file you had before named a different number of arms and was kept as ${reply.kept}: copy it back over ${reply.config_path} to return to that setup.` : "";
     const missing = reply.live_missing.length ? ` Live view stays off until you install the live extra (${reply.live_missing.join(", ")}) and save again.` : "";
-    $("savedLine").replaceChildren("Saved to ", el("code", {}, reply.config_path), `. This station is ${reply.robot.name} (${reply.robot.id}) on ${reply.platform}.${missing}`);
+    $("savedLine").replaceChildren("Saved to ", el("code", {}, reply.config_path), `. This station is ${reply.robot.name} (${reply.robot.id}) on ${reply.platform}.${missing}${kept}`);
     $("savedYaml").replaceChildren(...codeLines(reply.yaml, false));
     $("saved").classList.remove("hidden");
     // The confirmation takes the place of "Saves to ...", at the top of the step.
@@ -1814,7 +1850,7 @@ function renderCamStates(states) {
 function renderPower(status) {
   const running = !!status.motion && ["running", "parking"].includes(status.motion.state);
   $("stopbar").classList.toggle("hidden", !running);
-  if (running) setText($("stopPhase"), status.motion.state === "parking" ? `${status.motion.phase}. ${PARKING}` : status.motion.phase);
+  if (running) setText($("stopPhase"), status.motion.state === "parking" ? `${status.motion.phase}. ${parkingLine()}` : status.motion.phase);
   const parked = Object.keys(status.parked).length > 0;
   $("holdbar").classList.toggle("hidden", status.checks_on || !(status.powered || parked) || S.step === 5);
   const [arms, them] = driven(status) ? holding(status) : [];
@@ -1823,8 +1859,14 @@ function renderPower(status) {
   $("holdRelease").classList.toggle("hidden", !driven(status));
 }
 
-const PARKING = "Stay clear while it moves. STOP turns off both arms' motors at once, so they drop unless you support them.";
-const STOP_CUT = "STOP turned off both arms' motors where they were, so they drop unless supported. Support them now.";
+function parkingLine() {
+  return SIDES.length === 2 ? "Stay clear while it moves. STOP turns off both arms' motors at once, so they drop unless you support them."
+    : "Stay clear while it moves. STOP turns off the arm's motors, so it drops unless you support it.";
+}
+function stopCutLine() {
+  return SIDES.length === 2 ? "STOP turned off both arms' motors where they were, so they drop unless supported. Support them now."
+    : "STOP turned off the arm's motors where it was, so it drops unless supported. Support it now.";
+}
 
 function parkedLine(status) { return Object.values(status.parked).join(" "); }
 
@@ -1897,6 +1939,9 @@ async function start() {
   $("savedLine").classList.add("hidden");
   $("saveWhere").replaceChildren("Saves to ", el("code", {}, S.state.config_path), `${S.state.exists ? " and replaces the file that's there" : ""}.`);
   S.pick = S.state.existing_body;
+  // A saved one-arm SO-101 opens on its side, as the file has it.
+  // Only where the platform offers one arm (`one_arm`, PLATFORM_SO101_ONE_ARM); elsewhere How many arms? is hidden.
+  if (S.pick === "so101") S.side = S.state.one_arm ? S.state.existing_side || "" : "";
   if (S.pick === "so101") checkSo101();  // a station file for an SO-101: check its files against the arms at once
   S.so101Files = S.state.so101_calibrations.map((file) => ({ ...file }));
   showPick();
@@ -2004,7 +2049,8 @@ $("camsDone").onclick = () => {
 };
 $("homeOk").onclick = homeOk;
 $("homeNext").onclick = () => { if (!refused("homeNext")) go(S.reach ? 4 : 5); };
-for (const side of SIDES) {
+for (const b of $("so101Arms").querySelectorAll("[data-side]")) b.onclick = () => { S.side = b.dataset.side; renderRobots(); };
+for (const side of ALL_SIDES) {
   $(`reachClear-${side}`).onclick = () => guard("reachErr", async () => {
     await api("POST", "/api/reach/clear", { side });
     S.reachSpan[side] = 0;

@@ -301,8 +301,9 @@ def validate_dataset(path: str | os.PathLike[str], config: dict[str, Any]) -> Re
     These are the checks upload_dataset() runs before it sends anything, so a dataset that passes here passes there.
     They include each video's format, read with FFmpeg: H.264, HEVC, AV1 or VP9 in MP4, without a subtitle track, as
     the service requires. A dataset that passes is also read for recording mistakes the checks cannot refuse (a joint
-    that never moves, a jump between two frames, a frozen or black camera): the #Report `warnings`, which are worth
-    reading before a fine-tune is paid for.
+    that never moves, a jump between two frames, actions the states do not follow, a frozen or black camera): the
+    #Report `warnings`, which are worth reading before a fine-tune is paid for. A warning refuses nothing, so `ok` is
+    True for a dataset that has them; read `warnings` as well as `ok`.
 
     @param path The dataset directory: one LeRobot v2.1 or v3.x dataset per subdirectory, or one such dataset itself;
         `~` is expanded, and hidden files are skipped. A v3.x dataset is checked as the v2.1 episodes the service

@@ -883,7 +883,8 @@ def robot_temp(paths: Paths, warn: float | None, stop: float | None, *, out: IO[
         cfg = config.load(tmp)
         if cfg.body not in config.MOTOR_TEMP_BODIES:
             raise errors.ConfigError(f"dream does not watch the motor temperatures of 'body: {cfg.body}'")
-        spec = motor_arm.with_temp_limits(importlib.import_module(f"robots.{cfg.body}").ARM, cfg.follower_l)
+        real_arm = cfg.follower_r if cfg.single_arm == "right" else cfg.follower_l
+        spec = motor_arm.with_temp_limits(importlib.import_module(f"robots.{cfg.body}").ARM, real_arm)
     except errors.ConfigError as exc:
         tmp.unlink(missing_ok=True)
         print(exc, file=out)

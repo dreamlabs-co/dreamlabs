@@ -1,6 +1,6 @@
 [project]
 name = "dreamlabs"
-version = "1.0.47"
+version = "1.0.49"
 description = "The dream library: the robots package with its dreamcli station command, and the DreamAPI policy client (import dream, from dreamlabs-client), as one pip install."
 readme = "README.md"
 license = "Apache-2.0"
@@ -51,8 +51,9 @@ dependencies = [
     "boto3>=1.36",
     "click<8.2.0",
     "dm-env==1.6",
-    # The client, with what its dataset checks and its live view need; the same major as the gateway accepts.
-    "dreamlabs-client[datasets,live]>=1.1.12,<2",
+    # The client, with what its dataset checks and its live view need (1.1.14: the one-arm request a one-arm SO-101 station
+    # sends); the same major as the gateway accepts.
+    "dreamlabs-client[datasets,live]>=1.1.14,<2",
     "einops>=0.7 ; python_version >= '3.11'",
     "jax==0.7.1 ; python_version >= '3.11'",
     "jax-dataclasses==1.6.3 ; python_version >= '3.11'",
@@ -92,13 +93,15 @@ dependencies = [
 # line earlier client releases printed, still resolves: websockets, which `dream.experimental` records with on every
 # policy, is in the base list. `so101` is the robots
 # package's own: the SO-101's servo bus is LeRobot's, which needs Python 3.12 and brings torch, so only an SO-101
-# station installs it.
+# station installs it. `rebot` is Seeed's LeRobot plugin for the reBot B601-DM, which the example reBot driver
+# (`robots/examples/seeed_rebot/`) runs on; it brings LeRobot and motorbridge, so only a reBot station installs it.
 [project.optional-dependencies]
 hardware = []
 ui = []
 live = []
 record = []
 so101 = ["lerobot[feetech]>=0.5 ; python_version >= '3.12'"]
+rebot = ["lerobot-robot-seeed-b601>=1.0.5 ; python_version >= '3.12'"]
 
 [project.scripts]
 dreamcli = "robots.cli:main"

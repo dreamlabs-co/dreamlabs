@@ -800,6 +800,42 @@ def test_a_motor_too_hot_while_the_arms_hold_after_the_checks_parks_that_arm() -
     assert station.motion().state == "done" and station.session.status()["parked"] == {}
 
 
+LOST = (
+    "arm 'left': gripper is in fault 0xD, lost contact with the computer (no command for too long: the program "
+    "stopped, or the CAN cable dropped): check the CAN cable, then switch the arm off and on with the arm supported"
+)
+
+
+def test_a_motor_that_lost_contact_under_power_gets_the_lost_contact_card_not_the_heat_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Damiao motor's fault 0xD (no command for too long) during Move under power names the link to the computer,
+    not heat or load; the row reads "Guard left" on the page, and the arm parks as for any other alarm."""
+    station = Station("metal")
+    station.find_arms()
+    station.set_home()
+    left = station.rig.arms[LEFT]
+    monkeypatch.setattr(
+        setup_fakes.Driver, "alarm", lambda driver: LOST if driver.arm is left and left.writes > 3 else None
+    )
+    motion = station.motion()
+    rows = [row for row in motion.results if row["group"] == "alarm"]
+    assert rows and rows[0]["side"] == "left", motion.results
+    finding = rows[0]["finding"].as_json()
+    assert finding["cause"] == "lost_contact" and "lost contact with the computer" in finding["title"]
+    assert "CAN cable" in finding["fix"] and "cool" not in finding["fix"]
+    assert "lost_contact" in setup_checks.PARK_CAUSES and "alarm" in setup_checks.PARK_CAUSES
+
+
+def test_every_motion_group_has_a_name_on_both_pages() -> None:
+    """The results list labels a row by its group; a group the page has no name for reads "undefined left"."""
+    for page in ("setup_wizard.js", "setup_wizard_v2.js"):
+        text = (pathlib.Path(setup_motion.__file__).parent / page).read_text(encoding="utf-8")
+        line = next(line for line in text.splitlines() if "const groups = {" in line)
+        for group in ("hold", "nudge", "sweep", "watchdog", "limit", "alarm"):
+            assert f"{group}:" in line, (page, group)
+
+
 def test_a_parked_arm_is_said_once_and_in_plain_words() -> None:
     rig = test_metal.fake_rig()
     rig.motor("elbow_flex").temp_rotor_c = 80

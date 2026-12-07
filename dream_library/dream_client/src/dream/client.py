@@ -98,6 +98,8 @@ _OK = "DA-0000"
 _OK_NEW_SESSION = "DA-0001"
 _UNAUTHORIZED = "DA-1000"
 _BAD_REQUEST = "DA-4000"
+## The `DA-1000` reason for a key its account's monthly budget cap paused; the key itself is fine.
+_OVER_CAP = "over_cap"
 ## The bad request's reason for a checkpoint the key may not run.
 _UNKNOWN_CHECKPOINT = "unknown_checkpoint"
 ## The bad request's reason for a library the gateway refuses by the version it names
@@ -698,7 +700,9 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
     """Builds the exception for a non-OK status envelope, keeping DreamAPI's wording.
 
     @param status The envelope: `code`, `name`, `reason`, `retryable`, `retry_after_s`, `detail`.
-    @param called The gateway URL the request went to; a refused key names it and where it came from.
+    @param called The gateway URL the request went to; a refused key names it and where it came from, then says
+        the key may be from another site (`credentials.KEY_PER_SITE`), or, refused `over_cap`, that the account's
+        monthly budget cap paused it and how to raise it (`credentials.OVER_CAP`).
     @param checkpoint The model the request named; an unknown one is named, with where the valid ids are listed.
     @return The exception to raise; a library the gateway refused as outdated carries the command that installs the
         current one from the platform the credentials name.
@@ -714,6 +718,8 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
         message += f": {detail}"
     if code == _UNAUTHORIZED:
         where = credentials.describe_url(called)
+        if reason == _OVER_CAP:
+            return DreamAuthError(f"{message}; called {where}; {credentials.OVER_CAP}", code=code, reason=reason)
         return DreamAuthError(f"{message}; called {where}; {credentials.KEY_PER_SITE}", code=code, reason=reason)
     if code == _BAD_REQUEST:
         if reason == _UNKNOWN_CHECKPOINT:

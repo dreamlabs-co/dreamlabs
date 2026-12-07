@@ -70,6 +70,7 @@ from robots import (
     setup_urdf,
     setup_view,
     setup_wizard,
+    single_arm,
 )
 from robots.adapter import EefWire, zero_shot_embodiment
 
@@ -2997,6 +2998,88 @@ def test_the_redesigned_page_and_its_connection_route_are_off_until_the_flag_is_
     assert request(base, "GET", "/api/connection")[0] == 200
 
 
+def test_the_redesigned_page_sets_up_one_so101_arm_with_its_file_and_two_cameras(
+    tmp_path: pathlib.Path, platform: FakePlatform
+) -> None:
+    """The redesigned page (`dreamcli setup`'s default) asks an SO-101 owner how many arms. One arm picks that arm's
+    calibration file alone and sends the side with the pick; the pick's reply then makes every step the one arm's:
+    its drawings and reach map only, the one arm to find, and its wrist and the table camera. No other page."""
+    pytest.importorskip("dream_ik", reason="dream's IK needs Python 3.11 or newer")
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    page = setup_wizard.page_html(True)
+    assert 'id="so101Arms"' in page and 'data-side="left"' in page and 'data-side="right"' in page
+    assert "/one-arm" not in page, "one arm is set up on this page, not by a link to another"
+    calibration = str(so101_fakes.write_calibration(tmp_path / "right.json"))
+    robot = dataclasses.replace(setup_session.so101_robot([calibration], "tester/so101-pick"), side="right")
+    picked = setup_wizard._pick_reply(robot, setup_wizard.prefill({}, "so101", setup_wizard.wizard_roles(robot)))
+    assert picked["sides"] == ["right"] and picked["camera_roles"] == ["scene", "wrist_r"]
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        shown = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {"POST /api/robot": picked},
+                "base": st.base,
+                "set": {
+                    "pick": "so101",
+                    "side": "right",
+                    "so101Files": [{"path": calibration}],
+                    "so101Side": {"left": None, "right": calibration},
+                },
+                "values": {"embodiment": "tester/so101-pick"},
+                "call": "pickRobot",
+                "show": [
+                    "so101LeftBox",
+                    "so101RightBox",
+                    "so101OneNote",
+                    "homeViewLeft",
+                    "homeViewRight",
+                    "reachCol-left",
+                    "reachCol-right",
+                    "powerCol-left",
+                    "powerCol-right",
+                    "homeLead",
+                    "gripWords",
+                    "findHelp",
+                ],
+            },
+        )
+    sent = [r["body"] for r in shown["requests"] if r["key"] == "POST /api/robot"]
+    assert sent == [
+        {"body": "so101", "calibration": [calibration], "side": "right", "embodiment": "tester/so101-pick"}
+    ]
+    ids = shown["ids"]
+    assert ids["homeViewLeft"]["hidden"] and not ids["homeViewRight"]["hidden"]
+    assert ids["reachCol-left"]["hidden"] and not ids["reachCol-right"]["hidden"]
+    assert ids["powerCol-left"]["hidden"] and not ids["powerCol-right"]["hidden"]
+    assert ids["so101LeftBox"]["hidden"] and not ids["so101RightBox"]["hidden"] and not ids["so101OneNote"]["hidden"]
+    assert ids["homeLead"]["text"] == "Move the arm to its home pose."
+    assert ids["gripWords"]["text"].startswith("The gripper is relaxed too.")
+    assert ids["findHelp"]["text"] == "Plug the arm's USB adapter into this computer and turn on the arm."
+    assert shown["errors"] == []
+
+    # Find arms: the one arm moved and named is every arm the robot has, so the step is done and says so.
+    adapter = {"id": "serial-a", "kind": "serial", "open": "/dev/ttyACM0", "label": "USB serial adapter A"}
+    status = {
+        "wiggle": {"devices": {"serial-a": {"side": "right"}}, "moved": None, "several": False},
+        "assigned": {"right": "serial-a"},
+    }
+    found = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": {"GET /api/scan": {"arms": [adapter], "cameras": [], "others": []}},
+            "call": "applyPick",
+            "args": [picked],
+            "after": ["scanArms", ["renderWiggle", status]],
+            "show": ["wiggleAsk", "armsDone"],
+        },
+    )
+    assert found["ids"]["wiggleAsk"]["text"] == "Arm found"
+    assert not found["ids"]["armsDone"]["hidden"]
+
+
 def test_the_redesigned_page_has_every_element_the_wizard_script_uses() -> None:
     """The redesign runs its own script, `setup_wizard_v2.js`: every id it looks up is on the redesigned page, and so
     is each of its seven steps with the chip and summary the script fills."""
@@ -3174,6 +3257,121 @@ def test_a_home_joint_out_of_range_is_named_with_its_reading_the_range_and_which
     )
 
 
+def test_a_one_arm_so101_saves_one_follower_its_wrist_and_the_table_camera(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An SO-101 picked as one arm asks for that arm's wrist camera and the table camera, both needed; Save writes the
+    one `follower_*` section, refuses a wrist camera alone, and the file loads and passes the policy check as a
+    one-arm request (`robots.single_arm`)."""
+    pytest.importorskip("dream_ik", reason="dream's IK needs Python 3.11 or newer")
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    machine_id = tmp_path / "machine-id"  # a box with no /etc/machine-id (this Mac) still saves in the test
+    machine_id.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    monkeypatch.setattr(setup_access, "MACHINE_ID_FILES", (machine_id,))
+    calibration = so101_fakes.write_calibration(tmp_path / "arm.json")
+    so101 = dataclasses.replace(setup_session.so101_robot([str(calibration)], "tester/so101-pick"), side="right")
+    assert so101.sides == ("right",)
+    assert setup_wizard.wizard_roles(so101) == ("scene", "wrist_r")
+    assert setup_wizard.required_roles(so101) == ("scene", "wrist_r")
+    long_names = dataclasses.replace(so101, roles=("head", "left_wrist", "right_wrist"))
+    assert setup_wizard.wizard_roles(long_names) == ("head", "right_wrist")
+    assert setup_wizard.required_roles(long_names) == ("head", "right_wrist")
+    one_arm = {"right": {**arms("yam", kind="serial")["right"]}}
+    one_arm["right"]["settings"] = {"calibration": str(calibration)}
+    one_arm["right"]["home"] = np.append(HOMES["right"][:5], 0.0)
+    wrist_only = [setup_wizard._camera_row(dict(CAMERAS[1], name="wrist_r"), 0)]
+    with pytest.raises(errors.ConfigError, match="two cameras"):
+        setup_wizard.save(
+            setup_wizard.build_config(so101, one_arm, wrist_only),
+            tmp_path / "wrist-only.yaml",
+            platform.account,
+            "emb_tester_so101_pick",
+        )
+    assert not (tmp_path / "wrist-only.yaml").exists()
+    rows = [*wrist_only, setup_wizard._camera_row(dict(CAMERAS[0], name="scene"), 1)]
+    mapping = setup_wizard.build_config(so101, one_arm, rows)
+    assert (
+        "follower_l" not in mapping
+        and list(mapping["follower_r"])
+        and [c["name"] for c in mapping["cameras"]] == ["wrist_r", "scene"]
+    )
+    # the two-arm file the station ran before is kept beside the new one, and Save says where
+    before = yaml.safe_dump({"body": "so101", "follower_l": {"can_channel": "a"}, "follower_r": {"can_channel": "b"}})
+    (tmp_path / "one.yaml").write_text(before, encoding="utf-8")
+    saved = setup_wizard.save(mapping, tmp_path / "one.yaml", platform.account, "emb_tester_so101_pick")
+    assert saved.kept == str(tmp_path / "one.two-arm.yaml")
+    assert (tmp_path / "one.two-arm.yaml").read_text(encoding="utf-8") == before
+    again = setup_wizard.save(mapping, tmp_path / "one.yaml", platform.account, "emb_tester_so101_pick")
+    assert again.kept is None  # one arm saved over one arm: nothing to keep
+    loaded = config.load(tmp_path / "one.yaml")
+    assert loaded.single_arm == "right" and loaded.follower_l.can_channel == config.STANDIN_CHANNEL
+    assert loaded.follower_r.calibration == str(calibration)
+    dream_config = run.policy_config(loaded, "dreamlabs/dream-1-beta")
+    assert sorted(dream_config["embodiment"]["video"]) == ["scene", "wrist_r"]
+    assert all(part.startswith("right_") for part in dream_config["embodiment"]["state"])
+    # the pick's side is read as it is, and anything but a side is refused
+    assert setup_wizard._picked_side({"side": "right"}) == "right"
+    assert setup_wizard._picked_side({}) is None and setup_wizard._picked_side({"side": "two"}) is None
+    with pytest.raises(ValueError, match="left or right"):
+        setup_wizard._picked_side({"side": "middle"})
+
+
+def test_one_so101_arm_is_offered_only_where_the_platform_offers_it(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PLATFORM_SO101_ONE_ARM: where the account's platform does not offer one arm, `/api/state` says so,
+    both pages hide How many arms?, and a pick that names a side is refused naming the switch; Two arms picks as
+    before. The answer is asked once and kept."""
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    asked: list[str] = []
+    monkeypatch.setattr(single_arm, "offered", lambda platform_url: asked.append(platform_url) or False)
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.call("GET", "/api/state")[1]["one_arm"] is False
+        assert st.call("GET", "/api/state")[1]["one_arm"] is False
+        assert asked == [platform.account.platform_url], "asked once, then kept"
+        calibration = str(so101_fakes.write_calibration(tmp_path / "right.json"))
+        body = {"body": "so101", "calibration": [calibration], "embodiment": "tester/so101-pick"}
+        status, refused = st.call("POST", "/api/robot", {**body, "side": "right"})
+        assert status == 400 and "PLATFORM_SO101_ONE_ARM" in json.dumps(refused)
+        assert st.server.session.robot is None or st.server.session.robot.side is None
+    for script in ("setup_wizard.js", "setup_wizard_v2.js"):
+        text = (PAGE.parent.parent / "src" / "robots" / script).read_text(encoding="utf-8")
+        assert '$("so101Arms").classList.toggle("hidden",' in text and "!S.state?.one_arm" in text, script
+
+
+def test_a_platform_that_cannot_be_asked_offers_no_one_arm_until_it_answers(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers: list[Any] = [OSError("no route to host"), True]
+
+    def ask(platform_url: str) -> bool:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return bool(answer)
+
+    monkeypatch.setattr(single_arm, "offered", ask)
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.server.one_arm_offered() is False
+        assert st.server.one_arm_offered() is True
+        assert st.server.one_arm_offered() is True and answers == []
+
+
+def test_kept_copy_names_the_file_only_when_the_number_of_arms_changes(tmp_path: pathlib.Path) -> None:
+    """A station file replaced by one for a different number of arms is copied beside it first (`kept_copy`): two
+    arms to one keeps `station.two-arm.yaml`, one to two keeps `station.one-arm.yaml`, and a first save or a re-save
+    with the same arms keeps nothing."""
+    path = tmp_path / "station.yaml"
+    two = {"follower_l": {}, "follower_r": {}}
+    one = {"follower_r": {}}
+    assert setup_wizard.kept_copy(path, two, one) == tmp_path / "station.two-arm.yaml"
+    assert setup_wizard.kept_copy(path, one, two) == tmp_path / "station.one-arm.yaml"
+    assert setup_wizard.kept_copy(path, two, two) is None and setup_wizard.kept_copy(path, one, one) is None
+    assert setup_wizard.kept_copy(path, {}, one) is None and setup_wizard.kept_copy(path, {}, two) is None
+
+
 def test_the_done_screen_has_a_dry_run_with_the_page_of_what_the_model_sees_before_the_station() -> None:
     """Both pages' Done screen leads with a dry run that opens the page of what the model sees (`--dry-run --view`,
     naming a model on any robot but a YAM) and the checks to make on it, before `dreamcli robot up`."""
@@ -3183,3 +3381,39 @@ def test_the_done_screen_has_a_dry_run_with_the_page_of_what_the_model_sees_befo
         assert view < done.index('"dreamcli robot up --view"'), script
         assert "First, check what the model sees" in done and "joints are in radians" in done, script
         assert """const model = S.pick === "yam" ? "" : ' --checkpoint "<your model>"';""" in done, script
+
+
+def test_one_so101_arm_lists_only_its_own_wrist_and_a_saved_one_arm_file_opens_on_its_side(
+    tmp_path: pathlib.Path, platform: FakePlatform
+) -> None:
+    """With one SO-101 arm, Select robot's "Expects cameras" names the table camera and that arm's wrist, not the
+    other wrist; two arms name all three. A saved one-arm file opens How many arms? on its side; two arms on Two."""
+    assert setup_wizard._one_side({"follower_r": {}}) == "right"
+    assert setup_wizard._one_side({"follower_l": {}}) == "left"
+    assert setup_wizard._one_side({"follower_l": {}, "follower_r": {}}) == ""
+    assert setup_wizard._one_side(None) == ""
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        state = st.call("GET", "/api/state")[1]
+        live = st.call("GET", "/api/status")[1]
+    assert state["existing_side"] == ""
+    embodiment = {"name": "tester/so101-pick", "cameras": ["head", "wrist_l", "wrist_r"]}
+
+    def chips(side: str) -> str:
+        shown = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {"GET /api/state": state, "GET /api/status": live},
+                "set": {"pick": "so101", "side": side, "embodiments": [embodiment]},
+                "values": {"embodiment": "tester/so101-pick"},
+                "call": "renderEmbodimentCameras",
+                "show": ["embodimentCams"],
+            },
+        )
+        assert shown["errors"] == [], shown["errors"]
+        return shown["ids"]["embodimentCams"]["text"]
+
+    right, left, both = chips("right"), chips("left"), chips("")
+    assert "head" in right and "wrist_r" in right and "wrist_l" not in right
+    assert "head" in left and "wrist_l" in left and "wrist_r" not in left
+    assert all(name in both for name in ("head", "wrist_l", "wrist_r"))

@@ -49,6 +49,9 @@ metal = ["python-can[serial]>=4.5"]
 # so101: the SO-101's servo bus, LeRobot's own (robots.feetech). LeRobot needs Python 3.12 and brings torch, so it is
 # the one extra a station installs on purpose.
 so101 = ["lerobot[feetech]>=0.5 ; python_version >= '3.12'"]
+# rebot: Seeed's LeRobot plugin for the reBot B601-DM, which the example reBot driver (examples/seeed_rebot/) runs on;
+# it brings LeRobot and motorbridge, so like so101 only a station with that robot installs it.
+rebot = ["lerobot-robot-seeed-b601>=1.0.5 ; python_version >= '3.12'"]
 
 [project.scripts]
 # `dreamcli setup` / `dreamcli robot up|down|log`: the station command line (robots.cli).
