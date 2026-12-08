@@ -4,7 +4,7 @@ When a robot does the wrong thing, either the model or the loop that runs it is 
 out. It serves the model's address on this computer; point your loop at it with one setting,
 `DREAM_GATEWAY_URL=http://127.0.0.1:<port>` (in the environment or `~/.dreamlabs/credentials`), and run the loop as
 you would with the model. Every get_action() is answered as the model answers it, a chunk of 48 rows, under an
-`action.<part>` for each `state.<part>` the call carries (and `q_r_chunk`, `q_l_chunk` for a YAM's keys), but the rows
+`action.<part>` for each `state.<part>` the call carries (and `q_r_chunk`, `q_l_chunk` for a YAM pair's), but the rows
 are a scripted motion from wherever the robot stands (#Plan). The loop's first call says which arm it drives
 (#dream.check_arm.identify): the client's `ik` config key sends each hand's pose and, to this address only, names its
 arm (an arm of your own by its arm file), and a YAM's parts name a YAM pair.
@@ -803,8 +803,9 @@ class StandIn:
                 return _refusal(session, "has finished: its lines are in the terminal it runs in")
             chunk = {part: rows[row : row + HORIZON] for part, rows in self.plan.table().items()}  # (48, width)
             actions: dict[str, Any] = {"per_key": {f"action.{part}": chunk[part].tolist() for part in state}}
-            for side, key in (("right", "q_r"), ("left", "q_l")):
-                if f"{side}_arm" in state and f"{side}_gripper" in state:
+            # The serve packs the arm chunks only for a pair; the client packs a one-arm body's itself.
+            if all(f"{side}_{part}" in state for side in ("right", "left") for part in ("arm", "gripper")):
+                for side, key in (("right", "q_r"), ("left", "q_l")):
                     rows_ = np.concatenate([chunk[f"{side}_arm"], chunk[f"{side}_gripper"]], axis=1).tolist()
                     actions[f"{key}_chunk"], actions[key] = rows_, rows_[0]
             code = "DA-0001" if sent is None else "DA-0000"

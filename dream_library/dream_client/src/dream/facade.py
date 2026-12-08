@@ -340,7 +340,7 @@ class DreamClient:
             steps will not give the best result). None takes `"embodiment"`, or `"task"` when `steps` is over
             `10000`.
         @param steps The training steps, any multiple of `100`: `500` to `10000` for an embodiment, default `500`;
-            `5000` to `30000` for a task, default `10000`. None takes the purpose's default. The price grows with the
+            `5000` to `50000` for a task, default `10000`. None takes the purpose's default. The price grows with the
             steps, and so does the time.
         @param resume_from The id of one of the account's fine-tuned models (`dream-1-ft:...`) to keep training: the
             job picks up where its training ended, optimizer and learning-rate schedule included, for `steps` new
@@ -610,8 +610,8 @@ class DreamClient:
         @return The action dict. A fine-tuned model's actions are under `per_key`: one `action.<part>` per part of its
             config's `action`, as rows, one per step (48 for Dream-1). A YAM body's are `q_r_chunk` and `q_l_chunk`,
             `[H, joints + 1]` (the arm's joint targets, then the gripper), already blended into the previous chunk so
-            the control loop meets no step where one chunk replaces the last. Any other key the model adds is passed
-            through.
+            the control loop meets no step where one chunk replaces the last. A body with one six-joint arm gets that
+            arm's chunk the same way, packed here from `per_key`. Any other key the model adds is passed through.
         @throws DreamConfigError No policy is open: call policy({"checkpoint": ...}) first. Also: the host is not a
             valid host name, or the API key holds a character an HTTP header cannot carry.
         @throws DreamObservationError Before anything is sent: no set_observation() since the episode started, the

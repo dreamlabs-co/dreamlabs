@@ -204,6 +204,113 @@ def test_c07p_width_one_parts_extra_entries_and_yam_chunks_pass(
     assert np.shape(action["q_r_chunk"]) == (HORIZON, 7) and np.shape(action["q_l_chunk"]) == (HORIZON, 7)
 
 
+def _one_arm_config(side: str, grip: str = "gripper", joints: int = 6) -> dict[str, Any]:
+    """A body with one arm under the YAM's part names, and a 2-wide base."""
+    spans = {f"{side}_arm": [0, joints], f"{side}_{grip}": [joints, joints + 1], "base": [joints + 1, joints + 3]}
+    return {"state": spans, "action": dict(spans), "video": {"top": "observation.images.top"}}
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize(
+    ("side", "grip", "chunk", "other"),
+    [("right", "gripper", "q_r_chunk", "q_l_chunk"), ("left", "grip", "q_l_chunk", "q_r_chunk")],
+)
+def test_a_one_arm_bodys_chunk_is_packed_from_per_key_and_its_seams_joined(
+    server: FakeDreamAPI, connection: dict[str, Any], side: str, grip: str, chunk: str, other: str, strict: bool
+) -> None:
+    """A loop that plays each chunk whole meets no step at the seam, the plan's end is kept, the gripper stays within
+    what the model answered, and `per_key` comes back as sent; a new episode joins nothing."""
+    config = _one_arm_config(side, grip)
+    start = 0.0
+
+    def reply() -> dict[str, Any]:
+        actions = parts_reply(config)
+        ramp = start + 0.01 * np.arange(HORIZON)
+        actions["per_key"][f"action.{side}_arm"] = np.repeat(ramp[:, None], 6, axis=1).tolist()
+        actions["per_key"][f"action.{side}_{grip}"] = [1.0] * (HORIZON // 2) + [0.0] * (HORIZON - HORIZON // 2)
+        return actions
+
+    serve_actions(server, reply)
+    observation = contract_observation(config)
+
+    with dream._open_policy({**connection, "embodiment": config, "strict": strict}) as client:
+        first = client.get_action(observation)
+        last = np.array(first[chunk])[-1]
+        start = float(last[0]) + 0.05
+        observation[f"state.{side}_arm"] = last[:6] - 0.02
+        second = client.get_action(observation, commanded={chunk: last})
+        client.reset_episode()
+        fresh = client.get_action(observation)
+
+    rows = np.array(second[chunk])
+    assert rows.shape == (HORIZON, 7) and other not in second
+    assert rows[0, :6] == pytest.approx(last[:6])
+    assert rows[-1, :6] == pytest.approx(np.full(6, start + 0.01 * (HORIZON - 1)))
+    assert rows[:, 6].min() >= 0.0 and rows[:, 6].max() <= 1.0
+    assert second["per_key"] == reply()["per_key"]
+    assert np.array(fresh[chunk])[0, :6] == pytest.approx(np.full(6, start))
+
+
+@pytest.mark.parametrize(
+    "config",
+    [YAM_CONFIG, ARM_CONFIG, _one_arm_config("right", joints=7), _one_arm_config("right", grip="hand")],
+    ids=["two_arms", "other_names", "seven_joints", "no_gripper"],
+)
+def test_no_other_bodys_chunk_is_packed_by_the_client(
+    server: FakeDreamAPI, connection: dict[str, Any], config: dict[str, Any]
+) -> None:
+    """A body that is not one six-joint arm and its gripper gets exactly what the serve sent."""
+    serve_actions(server, lambda: parts_reply(config))
+
+    with dream._open_policy({**connection, "embodiment": config}) as client:
+        assert client.get_action(contract_observation(config)) == parts_reply(config)
+
+
+def test_a_one_arm_chunk_the_serve_sends_is_kept_and_a_null_joint_answer_packs_none(
+    server: FakeDreamAPI, connection: dict[str, Any]
+) -> None:
+    """A serve that packs the one arm itself wins over the client's packing; null joints have no chunk."""
+    config = _one_arm_config("right")
+    actions = {**parts_reply(config), "q_r_chunk": [[0.1] * 7 for _ in range(HORIZON)]}
+    serve_actions(server, lambda: actions)
+
+    with dream._open_policy({**connection, "embodiment": config}) as client:
+        assert np.array(client.get_action(contract_observation(config))["q_r_chunk"]) == pytest.approx(0.1)
+        actions = parts_reply(config)
+        actions["per_key"]["action.right_arm"] = None
+        with pytest.raises(DreamActionError):
+            client.get_action(contract_observation(config))
+    with dream._open_policy({**connection, "embodiment": config, "strict": False}) as client:
+        assert "q_r_chunk" not in client.get_action(contract_observation(config))
+
+
+def test_a_one_arm_robot_with_parts_gets_its_chunk_as_targets(
+    server: FakeDreamAPI, connection: dict[str, Any]
+) -> None:
+    """With `parts`, the chunk is packed from the slots the model answers: joint targets, though the part's own rows
+    come back as changes."""
+    spans = {"joints": [0, 6], "jaw": [6, 7]}
+    state = {"joints": {"kind": "arm", "side": "right"}}
+    state["jaw"] = {"kind": "gripper", "side": "right", "closed": 0.0, "open": 1.0}  # type: ignore[dict-item]
+    config: dict[str, Any] = {
+        "state": spans,
+        "action": dict(spans),
+        "video": {"top": "observation.images.top"},
+        "parts": {"state": state, "action": {**state, "joints": {**state["joints"], "delta": True}}},
+        "actions": "absolute",
+    }
+    body = embodiments.parse(config)
+    assert body.plan is not None
+    answer = {f"action.{slot.name}": [[0.5] * slot.width] * HORIZON for slot in body.plan.action}
+    serve_actions(server, lambda: {"per_key": answer})
+
+    with dream._open_policy({**connection, "embodiment": config}) as client:
+        action = client.get_action(contract_observation(config))
+
+    assert np.array(action["q_r_chunk"]) == pytest.approx(np.full((HORIZON, 7), 0.5))
+    assert np.array(action["per_key"]["action.joints"])[1:] == pytest.approx(0.0)
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

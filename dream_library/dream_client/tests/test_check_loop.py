@@ -165,6 +165,28 @@ def run(
     return lines, stand_in
 
 
+def test_one_arm_is_answered_as_the_model_answers_it_and_the_client_packs_its_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The serve packs the arm chunks only for a pair, so the stand-in answers one arm under per_key alone: a client
+    that knows the body packs that arm's chunk, and one that does not gets none, as with the model."""
+    stand_in = check_loop.StandIn(rate=ROW_HZ, clock=Clock())
+    monkeypatch.setenv("DREAM_GATEWAY_URL", stand_in.serve(0))
+    spans = {"right_arm": [0, 6], "right_gripper": [6, 7]}
+    body = {"state": spans, "action": spans, "video": {"overhead": "observation.images.overhead"}}
+    try:
+        for config, chunks in (({"embodiment": body}, {"q_r_chunk"}), ({"strict": False}, set())):
+            with dream.DreamClient() as client:
+                client.policy({"checkpoint": "dreamlabs/dream-1-beta", **config})
+                state = {"state.right_arm": POSE[:6].copy(), "state.right_gripper": POSE[6:].copy()}
+                client.set_observation({"video.overhead": _picture("one")}, {"prompt": "go", **state}, timestamp=0.0)
+                action = client.get_action()
+            assert {key for key in action if key.endswith("_chunk")} == chunks
+            assert set(action["per_key"]) == {"action.right_arm", "action.right_gripper"}
+    finally:
+        stand_in.close()
+
+
 def _picture(note: str) -> str:
     """#FRAME_B64 with `note` in a comment segment: a picture of its own that still reads as a JPEG."""
     jpeg, text = base64.b64decode(FRAME_B64), note.encode()

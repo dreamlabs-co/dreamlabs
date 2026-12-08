@@ -79,6 +79,9 @@ _EMBODIMENT_KEY = "embodiment"
 ## The reply's joint head, which the serve answers as null on #OTHER_EMBODIMENT.
 _JOINT_HEAD_KEYS = ("action.right_arm", "action.left_arm")
 
+## Joints of the arm in a chunk packed from `per_key`: a YAM's six, the only width the serve packs.
+_PACKED_JOINTS = 6
+
 ## Observation group whose entries are camera windows on the wire: a non-empty list of base64 JPEG strings, oldest
 ## to newest. A bare string is a real mistake the serve reports only as "key video.<role> not found".
 _FRAME_WINDOW_GROUP: str = "image_window"
@@ -131,6 +134,21 @@ class _Checks:
     frame_window_group: str
     action: dict[str, dict[str, Any]]
     per_key_widths: dict[str, int]
+
+
+@dataclasses.dataclass(frozen=True)
+class _OneArm:
+    """The one arm of a body the serve answers under `per_key` alone, whose chunk the client packs (#_one_arm).
+
+    Attributes:
+    - chunk_key: The chunk key of the arm's side, `q_r_chunk` or `q_l_chunk`.
+    - arm: The `per_key` entry of its joints, `action.<side>_arm`.
+    - grip: The `per_key` entry of its gripper, `action.<side>_gripper` or `action.<side>_grip`.
+    """
+
+    chunk_key: str
+    arm: str
+    grip: str
 
 
 class PolicyClient:
@@ -280,6 +298,9 @@ class PolicyClient:
             if self._ik is not None or _is_embodiment_config(self._embodiment)
             else smoothing.ARM_POSE_KEYS
         )
+        # The serve packs the arm chunks only for a body with both arms; a one-arm body's is packed here, so its seams
+        # are joined too. With IK the client builds the chunks itself.
+        self._one_arm = _one_arm(self._embodiment) if self._ik is None else None
         fence = self._ik.fence if self._ik is not None and (self._ik.reach or self._ik.region) else None
         self._smoother = smoothing.SeamSmoother(action_hz, kinematics, pose_keys, fence)
         # Execution horizon, row rate and the sync/async switch (dream.pacing): what the caller's loop asks before
@@ -337,13 +358,14 @@ class PolicyClient:
             row makes: the first from the observed state, each later one from the row before); a pose part recorded
             but not trained is not among them. A YAM body's are `q_r_chunk` and `q_l_chunk`,
             `[H, joints + 1]` (the arm's joint targets, then the gripper), already blended into the previous chunk so
-            the control loop meets no step where one chunk replaces the last. Any other key the model adds is passed
-            through. The chunk comes back whole whatever the pacing; calls slower than `sync_above_ms` change only
-            when refill_due() says to ask again (`mode`). With `ik` and head `eef`, `q_r_chunk` and `q_l_chunk` are the
-            model's tool poses solved to joints, then blended the same way: the arm's joints in radians, then the
-            grip; for a beta robot so is head `joint`, from its joint answer. Those replies drop the serve's `q_r`
-            and `q_l`, the model's own first row of joints (a YAM-trained model's are YAM's), never this arm's;
-            `per_key` is the model's answer as it came.
+            the control loop meets no step where one chunk replaces the last. A body with one six-joint arm gets that
+            arm's chunk the same way, packed here from `per_key`. Any other key the model adds is passed through. The
+            chunk comes back whole whatever the pacing; calls slower than `sync_above_ms` change only when refill_due()
+            says to ask again (`mode`). With `ik` and head `eef`, `q_r_chunk` and `q_l_chunk` are the model's tool
+            poses solved to joints, then blended the same way: the arm's joints in radians, then the grip; for a beta
+            robot so is head `joint`, from its joint answer. Those replies drop the serve's `q_r` and `q_l`, the
+            model's own first row of joints (a YAM-trained model's are YAM's), never this arm's; `per_key` is the
+            model's answer as it came.
         @throws DreamObservationError Before anything is sent: the observation carries `embodiment` (set `robot`
             instead), it does not match the configured embodiment (strict mode), a value cannot be sent as JSON
             (bytes, a set, an object array; send each
@@ -435,10 +457,14 @@ class PolicyClient:
                 slow_network.warn(slow)
             if self._ik is not None:
                 action = self._ik.solve(action, observation, self._smoother, rtt_s, last)
-            if self._body is None:
-                return self._smoother.smooth(observation, action, sent_s, rtt_s, last)
+            packed = None if self._one_arm is None else _pack(self._one_arm, action)
+            if packed is not None:
+                action = {**action, **packed}
             # The joins anchor on the arms' joints as the model reads them (`state.<side>_arm`).
-            return _to_body(self._body, own, self._smoother.smooth(sent, action, sent_s, rtt_s, last))
+            action = self._smoother.smooth(observation if self._body is None else sent, action, sent_s, rtt_s, last)
+            if packed is not None:
+                action.update(_hold_grip(packed, action))
+            return action if self._body is None else _to_body(self._body, own, action)
         finally:
             self._lock.release()
 
@@ -897,6 +923,75 @@ def _planned(embodiment: Any) -> embodiments.Embodiment | None:
     if not _is_embodiment_config(embodiment) or "parts" not in embodiment:
         return None
     return _parse(embodiment)
+
+
+def _one_arm(embodiment: Any) -> _OneArm | None:
+    """The one arm of a body whose action has one side's `<side>_arm`, six wide, and that side's gripper, one wide.
+
+    The serve packs `q_r_chunk` and `q_l_chunk` only when both sides have them; this is the same rule for one side. The
+    body may act with other parts too (a base, a lift).
+
+    @param embodiment The value of `config["embodiment"]`.
+    @return The #_OneArm, or None for a block that is no valid embodiment config and for every other body.
+    """
+    if not _is_embodiment_config(embodiment):
+        return None
+    try:
+        body = _parse(embodiment)
+    except DreamConfigError:
+        return None  # strict mode refused it already; without it, a config this library cannot read changes nothing
+    if body.plan is None:
+        widths = {part: end - start for part, (start, end) in body.action.items()}
+    else:
+        widths = {slot.name: slot.width for slot in body.plan.action}
+    sides = [side for side in client_ik.SIDES if f"{side}_arm" in widths]
+    if len(sides) != 1 or widths[f"{sides[0]}_arm"] != _PACKED_JOINTS:
+        return None
+    side = sides[0]
+    for grip in (f"{side}_gripper", f"{side}_grip"):
+        if grip in widths:
+            if widths[grip] != 1:
+                return None
+            return _OneArm(client_ik.SIDES[side][0], f"action.{side}_arm", f"action.{grip}")
+    return None
+
+
+def _pack(one: _OneArm, action: dict[str, Any]) -> dict[str, npt.NDArray[np.float64]] | None:
+    """The one arm's chunk from the reply's `per_key`, as the serve packs a two-arm body's: the joints, then the
+    gripper.
+
+    @param one The arm.
+    @param action The model's action dict.
+    @return The chunk key to its `[rows, 7]`, or None when the reply carries that chunk already or no such rows.
+    """
+    per_key = action.get(_PER_KEY)
+    if action.get(one.chunk_key) is not None or not isinstance(per_key, dict):
+        return None
+    try:
+        joints = np.asarray(per_key.get(one.arm), dtype=np.float64)
+        grip = np.asarray(per_key.get(one.grip), dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if joints.ndim != 2 or joints.shape[1] != _PACKED_JOINTS or len(joints) == 0 or grip.size != len(joints):
+        return None
+    return {one.chunk_key: np.column_stack([joints, grip.reshape(-1)])}
+
+
+def _hold_grip(packed: dict[str, npt.NDArray[np.float64]], action: dict[str, Any]) -> dict[str, Any]:
+    """The packed chunk after the seam join, its gripper kept within the values the model answered.
+
+    The filter overshoots by a few percent where a gripper snaps open or shut, past what the gripper can do.
+
+    @param packed What #_pack returned.
+    @param action The action dict the smoother returned.
+    @return The chunk key to its rows, as lists.
+    """
+    out: dict[str, Any] = {}
+    for key, raw in packed.items():
+        rows = np.array(action[key], dtype=np.float64)
+        rows[:, -1] = rows[:, -1].clip(raw[:, -1].min(), raw[:, -1].max())
+        out[key] = rows.tolist()
+    return out
 
 
 def _to_model(body: embodiments.Embodiment, observation: dict[str, Any]) -> dict[str, Any]:
