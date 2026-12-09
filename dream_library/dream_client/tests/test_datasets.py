@@ -38,6 +38,7 @@ from dream.errors import (
     DreamDatasetError,
     DreamServerError,
     DreamUploadError,
+    message_of,
 )
 
 ## The YAM body as a customer writes it: 14-wide state and action in four parts, three cameras.
@@ -552,7 +553,7 @@ def test_a_temporary_directory_the_zip_cannot_be_made_in_is_an_upload_error_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
-    with pytest.raises(DreamUploadError, match="^cannot write the dataset zip: ") as refused:
+    with pytest.raises(DreamUploadError, match="(?m)^cannot write the dataset zip: ") as refused:
         _upload_to(service, dataset_dir)
     assert isinstance(refused.value.__cause__, OSError)
     assert service.registered == [] and service.datasets == {} and not transfer.zips
@@ -582,7 +583,7 @@ def test_a_temporary_disk_smaller_than_the_zip_is_a_config_error_with_both_sizes
         rf"\d+\.\d\d GiB \(([\d,]+) bytes\) free there and has 0\.00 GiB \({size - 1:,} bytes\)\. Set TMPDIR to a "
         r"directory on a disk with room \(TMPDIR=/path/with/space python upload\.py, or tempfile\.tempdir = "
         r"'/path/with/space' in a running Python\) and run the upload again\.",
-        str(refused.value),
+        message_of(refused.value),
     )
     assert needed is not None, str(refused.value)
     assert int(needed[1].replace(",", "")) >= size
@@ -616,7 +617,7 @@ def test_a_transfer_that_fails_reports_the_failure_and_raises_it_and_the_name_is
     service: FakeDataService, transfer: Transfer, dataset_dir: pathlib.Path
 ) -> None:
     transfer.fault = OSError("connection reset by peer\n  while sending part 3")
-    with pytest.raises(DreamUploadError, match="^connection reset by peer while sending part 3$"):
+    with pytest.raises(DreamUploadError, match="(?m)^connection reset by peer while sending part 3$"):
         _upload_to(service, dataset_dir)
     (dataset_id,) = service.datasets
     row = service.datasets[dataset_id]
@@ -636,10 +637,10 @@ def test_a_completion_the_service_refuses_reports_the_failure_with_the_services_
     service: FakeDataService, transfer: Transfer, dataset_dir: pathlib.Path
 ) -> None:
     transfer.short = 10
-    with pytest.raises(DreamUploadError, match=r"^the object is \d+ bytes, \d+ were declared$") as refused:
+    with pytest.raises(DreamUploadError, match=r"(?m)^the object is \d+ bytes, \d+ were declared$") as refused:
         _upload_to(service, dataset_dir)
     (row,) = service.datasets.values()
-    assert (row["status"], row["error"]) == ("failed", str(refused.value))
+    assert (row["status"], row["error"]) == ("failed", message_of(refused.value))
     assert isinstance(refused.value.__cause__, DreamServerError) and refused.value.__cause__.code == "validation"
 
 
@@ -662,7 +663,7 @@ def test_the_failure_line_is_at_most_the_services_limit(
     with pytest.raises(DreamUploadError) as refused:
         _upload_to(service, dataset_dir)
     (row,) = service.datasets.values()
-    assert len(str(refused.value)) == datasets._ERROR_LINE_MAX == len(row["error"])
+    assert len(message_of(refused.value)) == datasets._ERROR_LINE_MAX == len(row["error"])
 
 
 def test_an_embodiment_is_fetched_by_splitting_its_name_at_the_last_slash(monkeypatch: pytest.MonkeyPatch) -> None:

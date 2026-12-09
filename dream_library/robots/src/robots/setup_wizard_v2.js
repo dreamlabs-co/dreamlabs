@@ -32,7 +32,7 @@ const S = {
   state: null, step: 0, pick: null, robot: null, labels: null, prefill: null, scan: null, ticked: new Set(), opened: false,
   cams: {}, shots: [], dataset: null, status: null,
   so101Files: [], so101Side: { left: null, right: null }, side: "", urdf: null, homeBusy: false, embodiments: null, finished: false, missedPolls: 0, gone: false,
-  reach: false, reachSpan: {}, way: "wizard",
+  reach: false, reachSpan: {}, way: "wizard", preset: null,
 };
 // The 3D views: how the arm is drawn (GET /api/view), and both arms in the home step and in the powered checks.
 const V = { drawing: null, home: null, power: null, busy: false };
@@ -116,18 +116,56 @@ function summary(step, text) {
 // A robot card's name where the page says more than the body's label: OpenYAM arms are set up as a YAM.
 const CARD_LABEL = { yam: "YAM / OpenYAM" };
 
+// Robots set up as a robot of your own that have a card of their own, since the Arm model list alone hid them: the card
+// picks My own robot with dream's model of the arm already chosen (`ik`, one of GET /api/state's ik_arms), so the Arm
+// model card is left out, `driver` says where its driver comes from and `install` is the command for what it runs on.
+// Only the reBot has an example driver to name. The card is greyed when this install's dream IK has no such arm.
+const PRESETS = [
+  {
+    key: "rebot", title: "Seeed reBot", ik: "seeed_faas",
+    driver: "Download the reBot's driver with Example driver (reBot), then choose it. It runs on Seeed's LeRobot driver. Install it on the station, with ~/dream-env turned on:",
+    install: 'pip install "dreamlabs[rebot]"',
+  },
+];
+// The preset of a card's key, or undefined for a robot of ours or My own robot.
+const presetOf = (key) => PRESETS.find((p) => p.key === key);
+// The key of the card a robot on `body` and `ik` opens on, or null: a station file, or a pick made before the page was
+// opened again, on the reBot's arm opens on the reBot's card, not on My own robot.
+const presetKey = (body, ik) => (body === "custom" && PRESETS.find((p) => p.ik === ik)?.key) || null;
+
+// A card picked. A preset's picks My own robot on its arm. Leaving a preset's card drops its arm, so My own robot
+// picked later starts with no arm, as it does on a fresh page, rather than with one the operator never chose there.
+function pickCard(key) {
+  const preset = presetOf(key);
+  if (S.preset && !preset) Object.assign(S, { armWay: null, ourIk: "" });
+  Object.assign(S, preset ? { pick: "custom", preset: key, armWay: "ours", ourIk: preset.ik } : { pick: key, preset: null });
+  showPick();
+  if (key === "so101") checkSo101();
+}
+
 function renderRobots() {
+  const arms = new Set(S.state.ik_arms.map((arm) => arm.name));
   const choices = S.state.robots.map((robot) => ({
     key: robot.body, title: CARD_LABEL[robot.body] || robot.label, sub: robot.unavailable || "", off: !!robot.unavailable, note: robot.note,
   }));
+  // Greyed with the server's words for the other cards: dream's IK missing, else the arm it lacks.
+  choices.push(...PRESETS.map((p) => ({
+    key: p.key, title: p.title, sub: arms.has(p.ik) ? "" : S.state.ik_error || `this install's dream IK has no ${p.ik}`,
+    off: !arms.has(p.ik), note: null,
+  })));
   choices.push({ key: "custom", title: "My own robot", sub: "", off: false, note: null });
+  const card = S.preset || S.pick;
   $("robots").replaceChildren(...choices.map((c) => el("button", {
-    class: "robot" + (S.pick === c.key ? " on" : ""), disabled: c.off,
-    onclick: () => { S.pick = c.key; showPick(); if (c.key === "so101") checkSo101(); },
+    class: "robot" + (card === c.key ? " on" : ""), disabled: c.off,
+    onclick: () => pickCard(c.key),
   }, el("b", {}, c.title), el("span", {}, c.sub))));
-  const picked = choices.find((c) => c.key === S.pick);
+  const picked = choices.find((c) => c.key === card);
   const self = S.way === "self";
+  const preset = presetOf(S.preset);
   $("custom").classList.toggle("hidden", self || S.pick !== "custom");
+  $("armCard").classList.toggle("hidden", !!preset);
+  $("presetDriver").replaceChildren(...(preset ? [preset.driver, terminal("presetInstall", preset.install)] : []));
+  $("presetDriver").classList.toggle("hidden", !preset);
   $("so101").classList.toggle("hidden", self || S.pick !== "so101");
   $("so101Arms").classList.toggle("hidden", !S.state?.one_arm);
   for (const b of $("so101Arms").querySelectorAll("[data-side]")) {
@@ -246,14 +284,18 @@ function markReplace(text) {
 async function showTemplate() {
   const path = S.state.config_path, model = S.pick === "yam" ? "" : ' --checkpoint "<your model>"';
   const run = `dreamcli robot run --config ${path}${model} --task "<what to do>"`;
+  // A preset's card knows its arm, so its file has it filled in and needs no arm from a URDF.
+  const preset = presetOf(S.preset);
+  const fromUrdf = S.pick === "custom" && !preset;
   $("selfPath").textContent = path;
-  const yaml = (await api("GET", `/api/template?body=${encodeURIComponent(S.pick)}`)).yaml;
+  const arm = preset ? `&ik=${encodeURIComponent(preset.ik)}` : "";
+  const yaml = (await api("GET", `/api/template?body=${encodeURIComponent(S.pick)}${arm}`)).yaml;
   $("selfYaml").replaceChildren(...markReplace(yaml.replace(/^(#.*\n)+\n?/, "")));  // the table says what the comments did
   $("selfCanRow").classList.toggle("hidden", !yaml.includes("can_channel"));
   showCommand("selfDry", `${run} --dry-run --view`);
-  $("selfTcp").classList.toggle("hidden", S.pick !== "custom");
+  $("selfTcp").classList.toggle("hidden", !fromUrdf);
   // Set each arm's home is the third card, the fourth when the URDF card comes before it.
-  for (const id of ["homeStep", "homeStepRow"]) $(id).textContent = S.pick === "custom" ? "4" : "3";
+  for (const id of ["homeStep", "homeStepRow"]) $(id).textContent = fromUrdf ? "4" : "3";
   showCommand("selfRun", run);
   $("selfDocs").href = `${S.state.connection.platform_url}/docs/set-it-up-yourself/`;
 }
@@ -839,6 +881,7 @@ function applyPick(reply) {
 
 async function resume(picked) {
   S.pick = picked.robot.body;
+  S.preset = presetKey(S.pick, picked.robot.ik_arm);
   renderRobots();
   applyPick(picked);
   await scanArms();
@@ -955,14 +998,15 @@ async function typeArm() {
   });
 }
 
-function linkProblem(device) {
-  if (device.kind === "slcan" && device.via && device.state !== "up") {
-    return `The slcand connection ${device.via} is ${device.state || "missing"}. Run sudo ip link set ${device.via} up, or stop slcand so setup can open the adapter directly.`;
-  }
-  if (device.kind === "can" && device.state && device.state !== "up") {
-    return `This CAN connection is ${device.state}. Run sudo ip link set ${device.open} up type can bitrate 1000000; the list refreshes on its own.`;
-  }
-  return null;
+// What a row says about its CAN link when the link is not up, and the command that brings it up: the scan's
+// `up_command` (setup_devices.py), so the page never builds a command of its own. Before Find arms the list refreshes
+// on its own (refreshArms()); once Find arms has opened the arms it holds still, so the row says to click Start over.
+function linkProblem(device, opened) {
+  if (!device.up_command) return null;
+  const text = device.kind === "slcan"
+    ? `The slcand connection ${device.via} is ${device.state || "missing"}. Run this command, or stop slcand so setup can open the adapter directly${opened ? ", then click Start over" : ""}.`
+    : `This CAN connection is ${device.state}. ${opened ? "Run this command, then click Start over." : "Run this command. The list refreshes on its own."}`;
+  return { text, command: device.up_command };
 }
 
 // Once both arms are found, every other port listed is not an arm: setup closed it, and the row says so rather than
@@ -979,19 +1023,26 @@ function renderDevices(wiggle, assigned) {
       $("openArms").disabled = !S.ticked.size;
       renderDevices(wiggle, assigned);
     } });
-    const problem = linkProblem(device);
+    const down = linkProblem(device, opened);
+    // After Find arms only an arm in use needs its link: an adapter left unticked, or found not to be an arm, says
+    // nothing of it rather than to click Start over, which would drop the arms found.
+    const problem = opened && (notArm || !S.ticked.has(device.id)) ? null : down;
     const info = el("div", {},
       el("div", { class: "name" }, device.label),
       el("div", { class: "path" }, device.open),
       notArm ? el("div", { class: "sub2" }, `Not an arm. ${SIDES.length === 2 ? "Neither arm is" : "Your arm isn't"} on this port, so setup closed it and left it out of your robot.`) : null,
       !notArm && opened && !live && !(S.openErrors || {})[device.id] && S.ticked.has(device.id) ? el("div", { class: "sub2" }, "Couldn't open this adapter.") : null,
-      problem ? el("div", { class: "err" }, problem) : null,
+      problem ? el("div", { class: "err" }, problem.text) : null,
+      // The row is a label: a click in the command's box (to select or copy it) must not tick or untick the adapter.
+      problem ? el("div", { class: "rowcmd", onclick: (e) => e.preventDefault() }, terminal(`up-${device.id}`, problem.command)) : null,
       live && live.calibration ? el("div", { class: "sub2" }, `Motors match ${live.calibration}`) : null,
       // Find arms tells which picked file is which arm; only a file picked for neither arm is worth a word.
       live && live.side && live.calibration && S.so101Side[live.side] && !Object.values(S.so101Side).some((path) => path && path.split("/").pop() === live.calibration)
         ? el("div", { class: "err" }, `You chose ${S.so101Side[live.side].split("/").pop()} for the ${live.side} arm, but this arm's motors match ${live.calibration}. Check which file belongs to which arm, then choose again in Select robot.`) : null,
       live && live.error ? el("div", { class: "err" }, live.error) : null,
-      S.openErrors && S.openErrors[device.id] ? el("div", { class: "err" }, S.openErrors[device.id]) : null,
+      // A link that is down refuses Find arms; the row's own line already says what to do (or, on an adapter not in
+      // use, there is nothing to do), so the refusal is not said again.
+      S.openErrors && S.openErrors[device.id] && !down ? el("div", { class: "err" }, S.openErrors[device.id]) : null,
     );
     const off = !S.ticked.has(device.id) || notArm;
     // Once Find arms has named an arm, its adapter carries the side.
@@ -1143,26 +1194,77 @@ async function assign(device, side) {
   });
 }
 
+// The arm-name card: the rule's install command, and a note saying whether it is installed (the server reads the rule
+// file, `installed`) and when the names take effect. The command is written again only when it changed, so a recheck
+// (recheckRule()) never drops a selection in it.
 async function showRule() {
   const anyCan = S.scan.arms.some((d) => d.kind === "can" && d.usb && Object.values(S.status.assigned).includes(d.id));
   if (!anyCan) return;
+  S.ruleAtMs = Date.now();
   try {
     const rule = await api("GET", "/api/udev_rule");
-    showCommand("udevText", rule.install);
+    S.rule = rule;
+    // Only the install: the checks after the restart look for names no link has yet, so Setup complete gives them.
+    if ($("udevText").textContent !== rule.before_reboot) showCommand("udevText", rule.before_reboot);
     const named = Object.entries(rule.in_effect).filter(([, ok]) => ok).map(([s]) => s);
     const all = named.length === Object.keys(rule.in_effect).length;
     const port = rule.by_port.length ? ` The ${rule.by_port.join(" and ")} adapter has no serial number, so it's named by its USB port. Keep it in that port.` : "";
-    $("udevNote").textContent = ((all ? "" : "The arm names take effect at the next reboot. Reboot this computer before you run dreamcli robot up.") + port).trim();
+    const restart = "The arm names take effect when this computer restarts. Restart it after you finish setup, before you start the robot: the last page gives the commands.";
+    const installed = rule.installed ? "Installed." : "Not installed yet. After you run the command, this changes to Installed.";
+    $("udevNote").textContent = ((all ? "" : `${installed} ${restart}`) + port).trim();
     const found = S.status && SIDES.every((side) => S.status.assigned[side]);
     $("udev").classList.toggle("hidden", !found || !S.opened);
   } catch (exc) { $("armsErr").textContent = exc.message; }
 }
 
+// Milliseconds between the arm-name card's asks while its rule is not installed: poll() runs far more often, and each
+// ask reads the rule file on the station.
+const RULE_RECHECK_MS = 3000;
+
+// While the arm-name card waits for its rule to be installed, it asks again every few seconds, so its note says
+// Installed once the command has run. Called from poll().
+function recheckRule() {
+  const rule = S.rule;
+  if (!rule || rule.installed || Object.values(rule.in_effect).every(Boolean)) return;
+  if ($("udev").classList.contains("hidden") || Date.now() - (S.ruleAtMs || 0) < RULE_RECHECK_MS) return;
+  showRule();
+}
+
 // Step 2: the cameras.
+// A camera this account may not open (the scan's `access_denied`; the state's `over_ssh`, setup_devices.over_ssh()):
+// its picture says only that, and the box under the pictures, shown only then, says why (an ssh session, or not the
+// account at the desktop) and gives the command where it can be copied. The command's `$USER` is filled by the shell
+// it is pasted into: the account setup runs as, in the session that started it. `mux`, the state's `multiplexer`
+// (setup_devices.multiplexer()): tmux or screen keeps the old groups, so setup is started again outside it.
+function cameraAccess(ssh, mux) {
+  const title = ssh ? "Allow cameras over ssh" : "Allow cameras for this account";
+  return {
+    picture: `Can't open this camera${ssh ? " over ssh" : ""}. See ${title}, below.`,
+    box: [
+      el("span", { class: "title" }, title),
+      el("span", {}, ssh
+        ? "Over ssh, an account can open the cameras only if it's in the video group. The account logged in at this computer's own desktop doesn't need it. Run this once in this ssh session:"
+        : "Only the account logged in at this computer's desktop can open the cameras without being in the video group. Run this once as the account running setup:"),
+      terminal("camAccessCmd", "sudo usermod -aG video $USER"),
+      el("span", {}, `Then ${ssh ? "close this ssh session, connect again" : "log out and back in"}, and start dreamcli setup again${mux ? `, this time outside ${mux}: ${mux} keeps the account's old groups until you quit it` : ""}. You don't need to restart the computer.`),
+    ],
+  };
+}
+
+// The other programs holding a camera open (robots.camera_users), named so the operator can close them; hidden when none.
+function showCameraUsers(users) {
+  const busy = users ?? [];
+  $("camBusy").classList.toggle("hidden", busy.length === 0);
+  $("camBusyText").textContent = busy.length
+    ? `${busy.map((u) => `${u.name} (pid ${u.pid}) has ${u.device} open`).join("; ")}. Close ${busy.length === 1 ? "it" : "them"}, then take the pictures again.`
+    : "";
+}
+
 async function shootAll() {
   await guard("camErr", async () => {
     const scan = await api("GET", "/api/scan");
     S.shots = scan.cameras;
+    showCameraUsers(scan.camera_users);
     // Once taken: the button retakes them, and "A camera is missing" follows the pictures.
     $("shootAll").textContent = "Retake all pictures";
     $("shootAll").classList.remove("primary");
@@ -1180,8 +1282,14 @@ async function shootAll() {
         if (!reply.ok) throw new Error((await reply.json()).error);
         cam.img.src = URL.createObjectURL(await reply.blob());
         cam.frame.replaceChildren(cam.img);
-      } catch (exc) { cam.frame.replaceChildren(el("span", { class: "msg" }, exc.message)); }
+      } catch (exc) {
+        cam.error = cam.access_denied ? cameraAccess(S.state.over_ssh).picture : exc.message;  // shown by showCamPics()
+        cam.frame.replaceChildren(el("span", { class: "msg" }, exc.message));
+      }
     }
+    const denied = S.shots.some((cam) => cam.access_denied);
+    $("camAccess").replaceChildren(...(denied ? cameraAccess(S.state.over_ssh, S.state.multiplexer).box : []));
+    $("camAccess").classList.toggle("hidden", !denied);
     markRoles();
   });
 }
@@ -1224,7 +1332,8 @@ function showCamPics(cam, role) {
   const live = S.liveOn && role;
   let own = live ? liveImg(role, "live") : cam.img.cloneNode();
   if (!live) own.style.transform = TURN_CSS[role ? Number(S.cams[role].rotate || 0) : cam.rotate] || "";
-  if (!cam.img.src) own = el("span", { class: "msg" }, "Taking a picture...");
+  // A picture that failed says why (this user may not open the camera, it sends nothing), not that it is still coming.
+  if (!cam.img.src) own = cam.error ? el("span", { class: "msg bad" }, cam.error) : el("span", { class: "msg" }, "Taking a picture...");
   const liveTag = live ? el("span", { class: "livetag" }, el("span", { class: "dot", "aria-hidden": "true" }), "Live") : null;
   const ref = role ? refFrame(role, Date.now()).querySelector("img") : null;
   // The reference's opacity, under this camera's picture: down to see your camera through it, up to see the reference.
@@ -1314,8 +1423,12 @@ function markRoles() {
   showShotSettings();
   turnTiles();
   const missing = S.robot.roles.filter((role) => !S.cams[role].value).map((role) => [`the ${S.labels[role].short} camera`, "gallery"]);
-  gate("liveViews", missing);
-  gate("camsDone", missing);
+  // Continue and the live views open each role's camera, which a camera this account may not open refuses: both wait
+  // for the access the box under the pictures gives. A camera with no role holds nothing up.
+  const denied = S.robot.roles.some((role) => S.shots.some((cam) => cam.access_denied && holds(S.cams[role], cam)));
+  const needs = denied ? [...missing, ["camera access (see above)", "camAccess"]] : missing;
+  gate("liveViews", needs);
+  gate("camsDone", needs);
 }
 
 // The comparison's reference pictures (live views) loaded again, and the heading saying what they come from.
@@ -1898,7 +2011,7 @@ async function poll() {
     showGone(false);
     renderPower(S.status);
     if (S.robot && [1, 2, 3, 4, 5].includes(S.step)) {
-      if (S.step === 1) { renderWiggle(S.status); refreshArms(); }
+      if (S.step === 1) { renderWiggle(S.status); refreshArms(); recheckRule(); }
       if (S.step === 2) { renderCamStates(S.status.cameras.states); showReferenceSource(); }
       if (S.step === 3) { showHome(); showHomeSet(); renderGripper(S.status.gripper); }
       if (S.step === 4) renderReach(S.status.reach);
@@ -1939,6 +2052,7 @@ async function start() {
   $("savedLine").classList.add("hidden");
   $("saveWhere").replaceChildren("Saves to ", el("code", {}, S.state.config_path), `${S.state.exists ? " and replaces the file that's there" : ""}.`);
   S.pick = S.state.existing_body;
+  S.preset = presetKey(S.pick, ik);
   // A saved one-arm SO-101 opens on its side, as the file has it.
   // Only where the platform offers one arm (`one_arm`, PLATFORM_SO101_ONE_ARM); elsewhere How many arms? is hidden.
   if (S.pick === "so101") S.side = S.state.one_arm ? S.state.existing_side || "" : "";
@@ -2154,19 +2268,60 @@ function terminal(id, text) {
 }
 
 // The Setup complete page both ways of setting up end on, the step list's last step (Open Live view, setup_page.js).
-function showComplete(banners) {
+// `names`: pendingNames().
+function showComplete(banners, names) {
   const main = document.querySelector("main");
   main.replaceChildren(el("div", {}, el("p", { class: "stepof", id: "stepOf" }), el("h1", { id: "title" }, "Setup complete")),
-    ...banners, ...nextSteps());
+    ...banners, ...nextSteps(names));
   main.classList.add("finished");
+  // The stop and hold bars sit outside <main> and keep what the last poll said: Finish turned the motors off and
+  // stopped the server their buttons ask, so they would be stale, and the hold bar would cover the commands above.
+  for (const id of ["stopbar", "holdbar"]) $(id).classList.add("hidden");
 }
 
-// What to do once setup is done: the command to copy, and Live view, where the robot is driven from.
-function nextSteps() {
+// The arm-name rule's commands for after the restart (setup_devices.can_udev_rule()) while its names are not in
+// effect yet, as `{install, after, links}`, else null: a robot with no arm on a CAN link has no rule (the server
+// answers 400), and a rerun after the restart has its names already. `install` is the rule's install command while
+// the rule file does not hold it (`installed`), else null; `after` lists the links and `links` are the names it
+// should show. Asked before Finish stops the server, with the arms as saved.
+async function pendingNames() {
+  try {
+    const rule = await api("GET", "/api/udev_rule");
+    if (Object.values(rule.in_effect).every(Boolean)) return null;
+    return { install: rule.installed ? null : rule.before_reboot, after: rule.after_reboot, links: rule.links };
+  } catch (exc) {
+    if (exc instanceof Gone) throw exc;
+    return null;
+  }
+}
+
+// What to do once setup is done: the commands to copy, and Live view, where the robot is driven from. The saved
+// station names each CAN arm by its permanent name, which no link has until the restart, so the restart comes first,
+// and before it the rule's install while it is not installed: without it the restart gives no names. After the
+// restart only the names need checking, and the page says what the check should show: the robot commands below bring
+// each connection up themselves (cli.bring_up_links()).
+function nextSteps(names) {
   const live = `${S.state.connection.platform_url}/live`;
   const model = S.pick === "yam" ? "" : ' --checkpoint "<your model>"';
+  const install = names && names.install ? [
+    el("p", {}, "First, give each arm its permanent connection name. The rule from Find arms isn't installed yet, so run this on the station:"),
+    terminal("installCmd", names.install),
+    el("p", {}, "Then restart the station so the names take effect:"),
+  ] : [el("p", {}, "First, restart the station so each arm gets its permanent connection name. Run this on the station:")];
+  const restart = !names ? [] : [
+    ...install,
+    terminal("rebootCmd", "sudo reboot"),
+    el("p", {}, "After it restarts, check that each arm has its new name. Run this on the station:"),
+    terminal("namesCmd", names.after),
+    el("p", { class: "note" }, "You should see ",
+      ...names.links.flatMap((link, i) => [i ? " and " : "", el("code", {}, link)]),
+      `. DOWN next to ${names.links.length > 1 ? "them" : "it"} is fine: the commands below bring the connections up. If you still see `,
+      el("code", {}, "can0"), " or ", el("code", {}, "can1"),
+      ", the names didn't take effect: run dreamcli setup again, and its arm-name step says whether the rule is installed."),
+  ];
   return [
-    el("p", {}, "First, check what the model sees. Run this on the station; nothing is sent to the arms:"),
+    ...restart,
+    el("p", {}, `${restart.length ? "Then" : "First"}, check what the model sees. Run this on the station; nothing is sent to the arms:`),
     terminal("viewCmd", `dreamcli robot run${model} --task "<what to do>" --dry-run --view`),
     el("p", { class: "note" }, "Open the page it prints. Every camera is under its own key, upright, in natural colours and changing as things move; joints are in radians, each gripper 0 closed to 1 open; the prompt is your task. Then press Control-C."),
     el("p", {}, "Next, start your robot. Run this command on the station; --view serves the same page for every run:"),
@@ -2182,11 +2337,12 @@ const finishSetup = (button, errId) => () => busy([button], () => guard(errId, a
   const status = await api("GET", "/api/status");
   const question = driven(status) ? FINISH_POWERED[S.robot.body] || "Finishing turns off the powered arms. Support them first. Finish now?" : null;
   if (question && !(await ask("Finish setup?", question, "Finish"))) return;
+  const names = await pendingNames();
   await api("POST", "/api/exit");
   S.finished = true;
   const moving = driven(status) ? el("p", { class: "banner bad" }, "The arms are moving to rest and turning off. Stay clear until they stop.") : null;
   const stuck = stillHoldingLine(status) ? el("p", { class: "banner bad" }, stillHoldingLine(status)) : null;
-  showComplete([moving, stuck].filter(Boolean));
+  showComplete([moving, stuck].filter(Boolean), names);
 }));
 // Set up the station myself: Finish just closes the wizard; the station is set up from its terminal from here.
 $("selfClose").onclick = () => busy([$("selfClose")], () => guard("pickErr", async () => {

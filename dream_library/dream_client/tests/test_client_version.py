@@ -91,7 +91,11 @@ def test_an_outdated_library_is_a_bad_request_that_ends_with_the_install_command
     error = raised.value
     assert isinstance(error, DreamBadRequest) and isinstance(error, DreamServerError)
     assert (error.code, error.reason, error.retryable) == ("DA-4000", "client_outdated", False)
-    assert str(error) == (
+    assert error.message == (
         f"DreamAPI refused the inference request: DA-4000 BAD_REQUEST (client_outdated): {DETAIL}; install the "
         "library: pip install --upgrade dreamlabs"
+    )
+    # What a person reads: the plain line first, then the refusal as the gateway answered it.
+    assert str(error) == (
+        f"We've learned a lot since this version! Get the newest one and start again.\n{error.message}"
     )

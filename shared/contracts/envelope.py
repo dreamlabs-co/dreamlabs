@@ -8,7 +8,8 @@ The `name` and `retryable` fields of the envelope are derived from `code` and `r
 caller constructs a #Status from `code`, `reason` and `trace_id` only and cannot contradict the table.
 
 #CODE_HELP and #REASON_HELP are what each code and reason tells a customer of the `dream` client, and what to do about
-it; the customer docs' error-code page is generated from them. They are words only:
+it; the customer docs' error-code page is generated from them. #REASON_LINE is the one line a person reads first for
+each refusal, the first line of the client's error and of the robot page's message. They are words only:
 nothing that answers or reads an envelope consults them.
 """
 
@@ -50,6 +51,7 @@ class UnauthorizedReason(enum.StrEnum):
     UNKNOWN_KEY = "unknown_key"
     DISABLED = "disabled"
     OVER_CAP = "over_cap"
+    NO_CREDITS = "no_credits"
     NOT_ENTITLED = "not_entitled"
     REGION_NOT_SUPPORTED = "region_not_supported"
 
@@ -73,6 +75,10 @@ class BadRequestReason(enum.StrEnum):
     another shape, passes this check. Whatever that flag says, a call on a checkpoint whose robot has parts is refused
     unless its header is a `MAJOR.MINOR.PATCH` version no older than the first library that converts parts, so on such
     a checkpoint a request without the header, or whose version is of another shape, is refused too.
+
+    `INSTRUCTION_REFUSED` is the safety screens' refusal of an instruction (its words, or its words in the scene the
+    head camera shows), with the screen's reason as the detail; with `DREAMAPI_STEERING_INSTRUCTION_REFUSED` off it is
+    answered `MALFORMED` instead.
     """
 
     MALFORMED = "malformed"
@@ -82,6 +88,7 @@ class BadRequestReason(enum.StrEnum):
     GLOBAL_OP_REJECTED = "global_op_rejected"
     UNKNOWN_CHECKPOINT = "unknown_checkpoint"
     CLIENT_OUTDATED = "client_outdated"
+    INSTRUCTION_REFUSED = "instruction_refused"
 
 
 class ServeFaultReason(enum.StrEnum):
@@ -247,6 +254,11 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "Raise the budget cap on the platform's Billing page, or wait for the next month; the keys work again within "
         "about two minutes.",
     ),
+    UnauthorizedReason.NO_CREDITS: CustomerHelp(
+        "The account's prepaid credits have run out, so its API keys are paused.",
+        "Add credits, or turn on auto-reload, on the platform's Billing page; the keys work again within about two "
+        "minutes.",
+    ),
     UnauthorizedReason.NOT_ENTITLED: CustomerHelp(
         "The account may not run the checkpoint named.",
         "Pick a checkpoint that `DreamClient.get_models()` lists, or contact Dream Labs about access.",
@@ -313,6 +325,13 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "<platform>/downloads/latest && pip install ./dream-*.whl`, where `<platform>` is the platform your key is "
         "from (the error message gives the whole command), then start the run again.",
     ),
+    BadRequestReason.INSTRUCTION_REFUSED: CustomerHelp(
+        "The safety check refused the instruction: carrying it out, as written or in the scene the camera shows, "
+        "could hurt a person or animal, damage the robot or property, or point the cameras beyond the task; the "
+        "message says why.",
+        "Change the instruction, or what the camera sees (for example people standing right next to the robot), then "
+        "start the run again; if you think the refusal is wrong, contact Dream Labs with the message.",
+    ),
     ServeFaultReason.TIMEOUT: CustomerHelp(
         "The model server did not answer in time.",
         "Send the same request again.",
@@ -352,5 +371,98 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "No model server can be started for this checkpoint; for a fine-tune, its weights could not be prepared.",
         "Sending the request again tries once more; if it fails again, contact Dream Labs with the checkpoint id and "
         "the error message.",
+    ),
+}
+
+## The one line a person reads first for each refusal: what happened and what to do, with `{wait}` for how long to wait
+## (`retry_after_s` in words, "a moment" without it). Every reason but `new`, which is no refusal. The `dream` client
+## (`dream.errors.LINES`) and the robot page carry the same words, word for word.
+REASON_LINE: dict[Reason, str] = {
+    NewSessionReason.EXPIRED: "Things went quiet, so we paused. Park your robot safely and let's pick it back up.",
+    NewSessionReason.UNKNOWN: (
+        "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    NewSessionReason.SERVE_DIED: (
+        "Something stopped on our side. Park your robot safely, then start a new run. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    UnauthorizedReason.MISSING: "Knock knock, no key! Add your access key and let's get building.",
+    UnauthorizedReason.UNKNOWN_KEY: "Hmm, we don't recognize that key. Copy the full key and give it another go.",
+    UnauthorizedReason.DISABLED: "This key has been switched off. Make a new one and you're back to building.",
+    UnauthorizedReason.OVER_CAP: (
+        "You've been busy! You've hit this month's spending limit. Raise it to keep building."
+    ),
+    UnauthorizedReason.NO_CREDITS: "You've run out of credits! Top up to keep building.",
+    UnauthorizedReason.NOT_ENTITLED: (
+        "That model isn't unlocked for you yet. Pick another, or ask for access at support@dreamlabs.co or on Discord."
+    ),
+    UnauthorizedReason.REGION_NOT_SUPPORTED: (
+        "We haven't landed in your country yet. Let us know you want in at support@dreamlabs.co or ask on Discord!"
+    ),
+    NoCapacityReason.POOL_FULL: (
+        "Lots of robots are at work right now and we're at capacity. Please try again in {wait}. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    NoCapacityReason.POOL_WARMING: (
+        "We're warming up your model. Please try again in {wait}. If you've been waiting for a long time, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    NoCapacityReason.RATE_LIMITED: (
+        "You're moving faster than we can keep up with! Take a breath and try again in {wait}."
+    ),
+    NoCapacityReason.QUEUE_TIMEOUT: (
+        "The line is long right now, and your request didn't get through. Please try again in {wait}. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    NoCapacityReason.MAX_SERVES: (
+        "No more seats for this model right now. Please try again in {wait}, or ask us for more room. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    BadRequestReason.MALFORMED: "What you sent doesn't quite fit this model. Check your setup and send it again.",
+    BadRequestReason.TOO_LARGE: "That's more than we can carry at once. Send smaller pictures and try again.",
+    BadRequestReason.UNKNOWN_OP: "Your app asked for something we can't do yet. Update it and try again.",
+    BadRequestReason.INVALID_SESSION_ID: "We couldn't make sense of that one. Update your app and try again.",
+    BadRequestReason.GLOBAL_OP_REJECTED: "That setting lives on our side. Update your app and try again.",
+    BadRequestReason.UNKNOWN_CHECKPOINT: (
+        "We looked everywhere and couldn't find that model. Check the name and try again."
+    ),
+    BadRequestReason.CLIENT_OUTDATED: "We've learned a lot since this version! Get the newest one and start again.",
+    BadRequestReason.INSTRUCTION_REFUSED: "We are putting your safety first! Try a different instruction or scene.",
+    ServeFaultReason.TIMEOUT: (
+        "The model needs a little more time on this one. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    ServeFaultReason.ERROR: (
+        "We tripped up on that one, our mistake. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    ServeFaultReason.UNREACHABLE: (
+        "Our systems lost touch with each other for a moment. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    ServeFaultReason.CAPACITY: (
+        "We ran out of room, and our team is on it. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    GatewayFaultReason.INTERNAL: (
+        "Something broke on our side, not yours. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    GatewayFaultReason.STORE_WRITE_FAILED: (
+        "Your run didn't save this time. Please try again in {wait}. For more help, email support@dreamlabs.co or "
+        "ask on Discord."
+    ),
+    GatewayFaultReason.CANNOT_SCALE: (
+        "We couldn't get your model started, and that's on us. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    GatewayFaultReason.SERVICE_UNAVAILABLE: (
+        "Your model is taking a short break on our side. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    GatewayFaultReason.CONNECTION_TIMED_OUT: (
+        "The connection dropped before we could finish. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
     ),
 }

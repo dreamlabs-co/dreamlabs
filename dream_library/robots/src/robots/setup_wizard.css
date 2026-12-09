@@ -162,7 +162,9 @@ select.mono { font-family: var(--mono); font-size: 15px; }
 .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .chips code { padding: 3px 10px; border-radius: 8px; font-size: 13px; }
 .chips:empty { display: none; }
-input[type="checkbox"] { width: 18px; height: 18px; min-height: 0; padding: 0; accent-color: var(--ink); }
+/* A tick box or a radio button is a mark, not a field: without this the field rule above draws a radio 52px tall and
+   as wide as its row, which squeezes its label to a letter per line (the driver's classes, the URDF picks). */
+input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; min-height: 0; padding: 0; accent-color: var(--ink); }
 input[type="file"] { padding: 9px 12px; }
 input[type="range"] { min-height: 0; padding: 0; border: 0; }
 textarea { min-height: 112px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
@@ -506,6 +508,11 @@ h3.num::before { content: counter(selfstep); width: 28px; height: 28px; flex: no
 .arow.off .name, .arow.off .path { color: var(--muted); }
 .arow.moved { background: var(--fill); }
 .arow input[type="checkbox"] { width: 20px; height: 20px; margin: 0; accent-color: var(--ink); }
+/* A link that is not up: the command that brings it up, under the row's error, selectable rather than a tick. */
+.arow .rowcmd { margin-top: 8px; cursor: auto; }
+/* Give <account> access to the cameras: shown only for a camera this account may not open. */
+#camAccess { margin-top: 12px; }
+#camAccess .term { margin: 6px 0; }
 .muted { color: var(--muted); }
 #armsActions { justify-content: flex-end; margin-top: 16px; }
 #armCards { align-items: start; }
@@ -723,6 +730,8 @@ div.err[role="alert"]:not(:empty)::before { content: ""; position: absolute; lef
 .campics .frame { background: var(--ink); }
 .campics .frame.empty { background: var(--fill); }
 .campics .frame.empty .msg { color: var(--muted); }
+/* A picture that failed: why, readable on the dark frame. */
+.campics .frame .msg.bad { max-width: 52ch; color: #ffffff; font-size: 13px; line-height: 1.5; }
 .camlist .camrow .caminfo { display: flex; flex-direction: column; gap: 10px; padding: 0; }
 .camtop { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .camlist .camrow .turnicon { position: static; width: 36px; height: 36px; flex: none; }

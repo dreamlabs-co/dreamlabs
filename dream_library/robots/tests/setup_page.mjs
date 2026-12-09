@@ -17,7 +17,7 @@
 // laid out and no timer fires but by "wait", so a feed or a poll runs once. Without "base" a request with no scripted reply answers
 // 404, which the page shows as an error; a request without options is a GET, as in a browser (the camera pictures),
 // and a scripted reply is also a blob. Prints `{"ids": {id: {text, children, hidden, disabled, blocked, missing, ticked, value, turned
-// (the CSS transforms set inside it), open (a dialog shown)}}, "warnings": {id: [the texts of its class "err" descendants]}, "requests":
+// (the CSS transforms set inside it), open (a dialog shown), on (the texts of its class "on" descendants, a picked card)}}, "warnings": {id: [the texts of its class "err" descendants]}, "requests":
 // [{key, body}], "errors": [what the page logged with console.error, promises it left rejected, and each "<id>: text"
 // it wrote to an element whose id ends in Err, the page's error lines, though a later step cleared it], "summaries": {step: its
 // summary line}}`.
@@ -71,11 +71,19 @@ class FakeElement extends FakeNode {
     if (name === "src") this.src = String(value);
   }
   getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  // A shallow copy, as the DOM's cloneNode() without its deep flag: the tag, class and attributes, no children.
+  cloneNode() {
+    const copy = new FakeElement(this.tagName.toLowerCase());
+    copy.className = this.className;
+    for (const [name, value] of Object.entries(this.attrs)) copy.setAttribute(name, value);
+    return copy;
+  }
   addEventListener(type, handler) { this.on[type] = handler; }
   append(...kids) { for (const kid of kids) this.kids.push(kid instanceof FakeNode ? kid : new FakeText(kid)); }
   replaceChildren(...kids) { this.kids = []; this.append(...kids); }
   remove() {}
   scrollIntoView() {}
+  focus() {}
   showModal() { this.open = true; }
   focus() {}
   close() { this.open = false; }
@@ -120,7 +128,13 @@ globalThis.document = {
   },
   createElement: (tag) => new FakeElement(tag),
   querySelector: (selector) => root.querySelector(selector),
-  querySelectorAll: (selector) => root.querySelectorAll(selector),
+  // A list of selectors, each also `#id` or `#id <selector>` (the redesigned page's aria-pressed groups).
+  querySelectorAll: (selector) => selector.split(",").map((part) => part.trim()).flatMap((part) => {
+    const [, id, inside] = /^#([\w-]+)(?:\s+(.+))?$/.exec(part) || [];
+    if (!id) return root.querySelectorAll(part);
+    const node = globalThis.document.getElementById(id);
+    return inside ? node.querySelectorAll(inside) : [node];
+  }),
   addEventListener() {},
 };
 // The page's timers are kept, never fired on their own: a "wait" step runs those set for its delay. Only the page sees
@@ -234,11 +248,13 @@ const ids = Object.fromEntries(scenario.show.map((id) => {
     text: node.textContent, children: node.kids.length, hidden: node.classList.contains("hidden"), disabled: node.disabled,
     blocked: node.classList.contains("blocked"), missing: node.classList.contains("missing"),
     ticked, value: node.value, turned: descendants(node).map((kid) => kid.style.transform).filter(Boolean),
-    open: node.open,
+    open: node.open, on: descendants(node).filter((kid) => kid.classList.contains("on")).map((kid) => kid.textContent),
   }];
 }));
 const warnings = Object.fromEntries(Object.entries(byId).map(([id, node]) => [
   id, descendants(node).filter((kid) => kid.classList.contains("err")).map((kid) => kid.textContent).filter(Boolean),
 ]).filter(([, texts]) => texts.length));
 const summaries = Object.fromEntries(Object.entries(root.found).map(([sel, node]) => [/data-step="(\d+)"/.exec(sel)?.[1], node.textContent]).filter(([step]) => step));
-process.stdout.write(JSON.stringify({ ids, warnings, requests, errors, summaries }));
+// Also "main": the text of the page's <main> once the page drew into it (Setup complete), else null.
+const main = root.found.main ? root.found.main.textContent : null;
+process.stdout.write(JSON.stringify({ ids, warnings, requests, errors, summaries, main }));

@@ -15,6 +15,7 @@ key, and says to keep its terminal open.
 
 import dataclasses
 import datetime
+import errno
 import functools
 import http.server
 import io
@@ -55,6 +56,7 @@ import robots
 from robots import (
     beta_robots,
     bodies,
+    camera_users,
     config,
     errors,
     feetech,
@@ -513,6 +515,323 @@ def test_a_can_link_that_is_not_up_is_told_to_go_down_before_it_comes_up(tmp_pat
         "This CAN link is down: run sudo ip link set can_follower_l down, then sudo ip link set can_follower_l up "
         "type can bitrate 1000000, then look again."
     ]
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_the_redesigned_page_gives_a_link_that_is_not_up_its_command_to_copy(
+    tmp_path: pathlib.Path, opened: bool
+) -> None:
+    """Find adapters on the redesigned page put the bring-up command inside its red sentence, to be picked out by
+    hand, and only the up, which a link stuck after a bus fault refuses as busy. The sentence now points to the scan's
+    own command (`up_command`, down then up) in a Terminal box of its own; a link that is up says nothing.
+
+    Before Find arms the list refreshes on its own. Once Find arms has opened the arms, which the down link refused,
+    the list holds still, and the row said the link was down twice, the second time to click a Scan again button
+    neither page has: it now says it once, to click Start over, which scans again."""
+    command = "sudo ip link set can_follower_l down && sudo ip link set can_follower_l up type can bitrate 1000000"
+    down = {
+        "id": "can-AAA111", "kind": "can", "bus": "can", "open": "can_follower_l", "serial": "AAA111",
+        "usb": "1-2:1.0", "label": "CAN adapter AAA111", "detail": "CAN link can_follower_l, down", "state": "down",
+        "via": None, "up_command": command,
+    }  # fmt: skip
+    up = {
+        **down,
+        "id": "can-BBB222",
+        "serial": "BBB222",
+        "label": "CAN adapter BBB222",
+        "state": "up",
+        "up_command": None,
+    }
+    refused = setup_devices.explain(OSError(errno.ENETDOWN, "Network is down"))
+    shown = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": {
+                "GET /api/scan": {"arms": [down, up], "others": []},
+                "POST /api/arms/open": {"opened": {"can-AAA111": refused, "can-BBB222": None}},
+            },
+            "call": "scanArms",  # Find adapters, which ticks both
+            "click": ["openArms"] if opened else [],  # Find arms, which the down link refuses
+            "show": ["devices"],
+        },
+    )
+    then = "Run this command, then click Start over." if opened else "Run this command. The list refreshes on its own."
+    assert shown["warnings"]["devices"] == [f"This CAN connection is down. {then}"]
+    text = shown["ids"]["devices"]["text"]
+    assert text.count(command) == 1 and text.index("CAN adapter AAA111") < text.index(command) < text.index("BBB222")
+
+
+@pytest.mark.parametrize(
+    ("rule", "restart"),
+    [
+        ({"in_effect": {"left": False, "right": True}, "installed": True}, True),
+        ({"in_effect": {"left": False, "right": True}, "installed": False}, True),
+        ({"in_effect": {"left": True, "right": True}, "installed": False}, False),
+        (None, False),
+    ],
+    ids=["names-not-in-effect", "rule-not-installed", "names-in-effect", "no-can-arms"],
+)
+def test_setup_complete_says_to_restart_before_the_robot_while_the_arm_names_wait_for_it(
+    tmp_path: pathlib.Path, rule: dict[str, Any] | None, restart: bool
+) -> None:
+    """The saved station names each CAN arm by the name the udev rule gives, which no link has until the computer
+    restarts, yet the arm-name card's one block ran its checks before any restart and no page said to restart. Setup
+    complete now starts with the restart and then the checks, while a name is not in effect; a rerun after the
+    restart, and a robot with no arm on a CAN link (no rule: the server answers 400), go straight to the robot.
+
+    A rule whose install never ran gives no names at the restart either: while the rule file does not hold it, Setup
+    complete gives the install first.
+
+    After the restart the block checked the names and brought each link up with a grep, or a down and an up, per
+    link, unclear to read and with nothing saying what to look for: it is now the one command that lists the links,
+    then what it should show and what to do when it shows the old names; the robot commands bring the links up."""
+    before = "sudo tee /etc/udev/rules.d/90-dreamlabs-can.rules > /dev/null <<'EOF'\nRULE\nEOF\n"
+    after = "ip -br link show type can\n"
+    replies: dict[str, Any] = {"GET /api/status": {"holding": [], "still_holding": {}}, "POST /api/exit": {}}
+    if rule is not None:
+        links = ["can_follower_l", "can_follower_r"]
+        replies["GET /api/udev_rule"] = {**rule, "before_reboot": before, "after_reboot": after, "links": links}
+    shown = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": replies,
+            "set": {"state": {"connection": {"platform_url": "https://platform.test"}}, "pick": "yam"},
+            "click": ["finish"],
+            "show": ["saveErr"],
+        },
+    )
+    assert [r["key"] for r in shown["requests"]][-3:] == ["GET /api/status", "GET /api/udev_rule", "POST /api/exit"]
+    complete = shown["main"]
+    assert complete.startswith("Setup complete") and "dreamcli robot up --view" in complete, complete
+    model = complete.index("Then, check what the model sees") if restart else -1
+    expect = (
+        "You should see can_follower_l and can_follower_r. DOWN next to them is fine: the commands below bring the "
+        "connections up. If you still see can0 or can1, the names didn't take effect: run dreamcli setup again, and "
+        "its arm-name step says whether the rule is installed."
+    )
+    if restart:
+        assert complete.index(after) < complete.index(expect) < model, complete
+        assert "After it restarts, check that each arm has its new name. Run this on the station:" in complete
+        assert "sudo ip link set" not in complete and "grep" not in complete
+    if restart and rule is not None and not rule["installed"]:
+        assert (
+            complete.index(
+                "First, give each arm its permanent connection name. The rule from Find arms isn't installed"
+            )
+            < complete.index(before)
+            < complete.index("Then restart the station so the names take effect:")
+            < complete.index("sudo reboot")
+            < complete.index(after)
+            < model
+        )
+    elif restart:
+        assert complete.index("First, restart the station") < complete.index("sudo reboot") < complete.index(after)
+        assert complete.index(after) < model and before not in complete and "isn't installed" not in complete
+    else:
+        assert "sudo reboot" not in complete and after not in complete and before not in complete
+        assert "First, check what the model sees" in complete and "You should see" not in complete
+
+
+def test_setup_complete_hides_the_stop_and_hold_bars_finish_left_stale(tmp_path: pathlib.Path) -> None:
+    """The hold bar, pinned to the window's foot, kept saying the arms were powered on and offering Turn off motors on
+    Setup complete, over its robot commands, though Finish had turned the motors off and stopped the server that
+    button asks. Setup complete hides it and the stop bar; its own banners say what Finish did."""
+    shown = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": {"GET /api/status": {"holding": [], "still_holding": {}}, "POST /api/exit": {}},
+            "set": {"state": {"connection": {"platform_url": "https://platform.test"}}, "pick": "yam"},
+            "click": ["finish"],
+            "show": ["holdbar", "stopbar"],
+        },
+    )
+    assert shown["main"].startswith("Setup complete"), shown["main"]
+    assert shown["ids"]["holdbar"]["hidden"] and shown["ids"]["stopbar"]["hidden"], shown["ids"]
+
+
+def arm_row(serial: str, state: str = "up") -> dict[str, Any]:
+    """A CAN adapter as the scan lists it (setup_devices.arm_adapters()), its link up or not."""
+    link = f"can_{serial.lower()}"
+    command = f"sudo ip link set {link} down && sudo ip link set {link} up type can bitrate 1000000"
+    return {
+        "id": f"can-{serial}", "kind": "can", "bus": "can", "open": link, "serial": serial,
+        "usb": f"1-{serial[0]}:1.0", "label": f"CAN adapter {serial}", "detail": f"CAN link {link}, {state}",
+        "state": state, "via": None,
+        "up_command": None if state == "up" else command,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("ticked", "assigned", "warned"),
+    [
+        (True, {"left": "can-AAA111", "right": "can-BBB222"}, False),
+        (False, {"left": "can-AAA111"}, False),
+        (True, {"left": "can-AAA111"}, True),
+    ],
+    ids=["not-an-arm", "unticked", "arm-not-found-yet"],
+)
+def test_after_find_arms_only_an_adapter_in_use_is_told_to_bring_its_link_up(
+    tmp_path: pathlib.Path, ticked: bool, assigned: dict[str, str], warned: bool
+) -> None:
+    """After Find arms a spare adapter whose link is down, one found not to be an arm or left unticked, said to run
+    its command and click Start over, which would drop the arms already found for an adapter the robot does not use.
+    Such a row now says nothing of its link; a ticked adapter while an arm is still to be found still says it."""
+    spare = arm_row("CCC333", "down")
+    arms = [arm_row("AAA111"), arm_row("BBB222"), spare]
+    wiggle = {"devices": {"can-AAA111": {"side": "left"}, "can-BBB222": {"side": "right"}}}
+    refused = setup_devices.explain(OSError(errno.ENETDOWN, "Network is down"))
+    scenario: dict[str, Any] = {
+        "script": "setup_wizard_v2.js",
+        "replies": {
+            "GET /api/scan": {"arms": arms, "others": []},
+            "POST /api/arms/open": {"opened": {"can-AAA111": None, "can-BBB222": None, "can-CCC333": refused}},
+        },
+        "after": [["renderDevices", wiggle, assigned]],
+        "show": ["devices"],
+    }
+    # Find adapters ticks every adapter it lists, then Find arms opens them; the stub can't untick a row, so the
+    # unticked case is the list with no ticks, the arms open.
+    ticks = (
+        {"call": "scanArms", "click": ["openArms"]} if ticked else {"set": {"opened": True, "scan": {"arms": arms}}}
+    )
+    shown = run_page(tmp_path, {**scenario, **ticks})
+    text = shown["ids"]["devices"]["text"]
+    warnings = shown["warnings"].get("devices", [])
+    if warned:
+        assert warnings == ["This CAN connection is down. Run this command, then click Start over."]
+        assert text.count(spare["up_command"]) == 1
+    else:
+        assert warnings == [] and spare["up_command"] not in text, text
+        assert ("Not an arm." in text) is (len(assigned) == 2)
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_the_arm_name_card_says_whether_its_rule_is_installed_and_asks_again_until_it_is(
+    tmp_path: pathlib.Path, installed: bool
+) -> None:
+    """The arm-name card gave the install command but nothing said whether it had run, and a rule never installed
+    gives no names at the restart. Its note now says Installed once the rule file holds the rule, else Not installed
+    yet; while it is not, the poll asks again every few seconds (recheckRule()), so the note changes once the command
+    has run. An installed rule is not asked about again."""
+    before = "sudo tee /etc/udev/rules.d/90-dreamlabs-can.rules > /dev/null <<'EOF'\nRULE\nEOF\n"
+    rule = {
+        "before_reboot": before,
+        "after_reboot": "ip -br link show type can\n",
+        "in_effect": {"left": False, "right": False},
+        "by_port": [],
+        "installed": installed,
+    }
+    page = {
+        "scan": {"arms": [arm_row("AAA111"), arm_row("BBB222")]},
+        "status": {"assigned": {"left": "can-AAA111", "right": "can-BBB222"}},
+        "opened": True,
+    }
+    scenario = {"script": "setup_wizard_v2.js", "show": ["udev", "udevNote", "udevText"]}
+    restart = (
+        "The arm names take effect when this computer restarts. Restart it after you finish setup, before you start "
+        "the robot: the last page gives the commands."
+    )
+    said = "Installed." if installed else "Not installed yet. After you run the command, this changes to Installed."
+    shown = run_page(tmp_path, {**scenario, "replies": {"GET /api/udev_rule": rule}, "set": page, "call": "showRule"})
+    assert shown["ids"]["udevNote"]["text"] == f"{said} {restart}"
+    assert shown["ids"]["udevText"]["text"] == before and not shown["ids"]["udev"]["hidden"]
+    # The poll's recheck, once a few seconds have passed since the card last asked; the command has run since.
+    rechecked = run_page(
+        tmp_path,
+        {
+            **scenario,
+            "replies": {"GET /api/udev_rule": {**rule, "installed": True}},
+            "set": {**page, "rule": rule, "ruleAtMs": 0},
+            "call": "recheckRule",
+        },
+    )
+    asked = [r["key"] for r in rechecked["requests"]].count("GET /api/udev_rule")
+    assert asked == (0 if installed else 1)
+    if not installed:
+        assert rechecked["ids"]["udevNote"]["text"] == f"Installed. {restart}"
+
+
+def test_a_failed_picture_says_why_and_one_this_account_may_not_open_holds_continue_with_the_command_to_copy(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The redesigned page wrote a failed picture's error into a frame it never shows, so the camera read "Taking a
+    picture..." for good. A failed picture now says why in its place. A camera this account may not open (the scan's
+    `access_denied`) says only that it can't be opened, and over ssh that it is over ssh; the box under the pictures,
+    there only for this error, says why (an ssh session, or not the account at the desktop) and gives the command
+    for `$USER` to copy, never in the picture, and that no reboot is needed.
+
+    Continue opened the cameras anyway, which such a camera refused with the station's bare "could not open device":
+    while a role is given such a camera, Continue and the live views wait for the access, and say so. In tmux or
+    screen, setup started again in it still had the old groups: the box says to start it outside."""
+
+    def no_frame(source: str, value: str, **_: Any) -> bytes:
+        if source == "serial":
+            return setup_cameras.sample_jpeg("head", 0)
+        raise ValueError(f"{value}: delivers no frame")
+
+    def denied(source: str, value: str, **_: Any) -> bytes:
+        if source == "serial":
+            return setup_cameras.sample_jpeg("head", 0)
+        raise ValueError(setup_devices.camera_access_help(True, None))
+
+    scenario = {
+        "script": "setup_wizard_v2.js",
+        "replies": {},
+        "call": "shootAll",
+        "press": [["gallery", f'[data-role="{role}"]', i] for i, role in enumerate(("top", "left", "right"))],
+        "show": ["gallery", "camAccess", "camsDone", "camsDoneNeed", "liveViews"],
+    }
+    shown: dict[bool | str | None, dict[str, Any]] = {}
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.call("POST", "/api/robot", {"body": "yam"})[0] == 200
+        st.server.preview = no_frame
+        shown[None] = run_page(tmp_path, {**scenario, "base": st.base})
+        found = st.server.scan()
+        cams = [{**cam, "access_denied": cam["source"] == "device"} for cam in found["cameras"]]
+        st.server.scan = lambda: {**found, "cameras": cams}
+        st.server.preview = denied
+        for ssh, mux in ((True, None), (False, None), (True, "tmux")):
+            monkeypatch.setattr(setup_devices, "over_ssh", lambda ssh=ssh: ssh)
+            monkeypatch.setattr(setup_devices, "multiplexer", lambda mux=mux: mux)
+            shown[mux or ssh] = run_page(tmp_path, {**scenario, "base": st.base})
+    gallery = shown[None]["ids"]["gallery"]["text"]
+    assert "/dev/v4l/by-id/usb-cam-L-video-index0: delivers no frame" in gallery and "Taking a picture" not in gallery
+    assert shown[None]["ids"]["camAccess"]["hidden"] and not shown[None]["ids"]["camAccess"]["text"]
+    assert not shown[None]["ids"]["camsDone"]["blocked"] and not shown[None]["ids"]["camsDoneNeed"]["text"]
+    for ssh, picture, title, why, again in (  # outside tmux and screen
+        (
+            True,
+            "Can't open this camera over ssh.",
+            "Allow cameras over ssh",
+            "Over ssh, an account can open the cameras only if it's in the video group.",
+            "close this ssh session",
+        ),
+        (
+            False,
+            "Can't open this camera.",
+            "Allow cameras for this account",
+            "Only the account logged in at this computer's desktop can open the cameras",
+            "log out and back in",
+        ),
+    ):
+        ids = shown[ssh]["ids"]
+        gallery, box = ids["gallery"]["text"], ids["camAccess"]
+        assert gallery.count(f"{picture} See {title}, below.") == 2, gallery
+        assert "usermod" not in gallery and not box["hidden"] and box["text"].startswith(title)
+        assert why in box["text"] and "sudo usermod -aG video $USER" in box["text"] and again in box["text"]
+        assert "You don't need to restart the computer." in box["text"] and "pah" not in box["text"] + gallery
+        assert ids["camsDone"]["blocked"] and ids["liveViews"]["blocked"]
+        assert ids["camsDoneNeed"]["text"] == "Still needed: camera access (see above)."
+        assert "tmux" not in box["text"]
+    # In tmux (or screen) a new session was not enough: setup started in it again still had the old groups.
+    box = shown["tmux"]["ids"]["camAccess"]["text"]
+    assert box.startswith("Allow cameras over ssh") and box.endswith(
+        "Then close this ssh session, connect again, and start dreamcli setup again, this time outside tmux: tmux "
+        "keeps the account's old groups until you quit it. You don't need to restart the computer."
+    )
 
 
 def test_a_platform_that_cannot_list_models_still_sets_up_and_says_why_it_shows_our_pictures(
@@ -981,10 +1300,14 @@ class Station:
         return status, json.loads(data) if kind == "application/json" else data
 
 
-def test_the_whole_way_over_the_routes_on_a_clean_station(tmp_path: pathlib.Path, platform: FakePlatform) -> None:
-    """Robot, arms by moving them, the rule by serial, cameras (a swap is caught, then fixed), home, the powered checks
-    after the confirm with the arms drawn from their readings, the eyes answer, Save; then the file carries what the
-    page settled."""
+def test_the_whole_way_over_the_routes_on_a_clean_station(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Robot, arms by moving them, the rule by serial (installed once its file holds it), cameras (a swap is caught,
+    then fixed), home, the powered checks after the confirm with the arms drawn from their readings, the eyes answer,
+    Save; then the file carries what the page settled."""
+    rule_file = tmp_path / "90-dreamlabs-can.rules"
+    monkeypatch.setattr(setup_devices, "UDEV_RULE_PATH", str(rule_file))
     target = tmp_path / "station.yaml"
     with Station(target, platform.account) as st:
         status, page = st.call("GET", "/")
@@ -1020,6 +1343,9 @@ def test_the_whole_way_over_the_routes_on_a_clean_station(tmp_path: pathlib.Path
             "left": False,
             "right": False,
         }
+        assert rule["installed"] is False and str(rule_file) in rule["before_reboot"]
+        rule_file.write_text(rule["rule"], encoding="utf-8")  # what the install command writes
+        assert st.call("GET", "/api/udev_rule")[1]["installed"] is True
 
         assert st.call("GET", "/api/preview?source=device&value=x&width=640&height=480&fps=30")[0] == 200
         swapped = [dict(row) for row in CAMERAS]
@@ -1415,6 +1741,92 @@ def test_dreams_model_of_your_own_arm_starts_unpicked_and_a_rerun_brings_back_th
     assert ids["driverClasses"]["text"] == "my_robot.py has 2 classes. Which one runs one arm?ArmReadOnlyArm"
     assert ids["driverPicked"]["text"] == "\u2713 Using my_robot.py: Arm" and ids["customDriver"]["value"] == ""
     assert ids["embodiment"]["value"] == "tester/mine" and not ids["pickRobot"]["blocked"]
+
+
+def test_the_rebot_has_a_card_of_its_own_that_picks_a_robot_of_your_own_on_its_arm(
+    tmp_path: pathlib.Path, platform: FakePlatform
+) -> None:
+    """The reBot was missing from Select robot: it could be set up only as My own robot, by finding Seeed reBot
+    B601-DM in the Arm model list. The redesigned page has a Seeed reBot card before My own robot. It picks a robot of
+    your own on dream's `seeed_faas` arm, leaves the Arm model card out, says where the reBot's driver comes from, and
+    Continue sends that arm with the driver. Leaving the card drops its arm, so My own robot picked after it, straight
+    away or by way of another robot, starts with no arm; a station file on the reBot's arm opens on its card."""
+    embodiments = {"embodiments": [{"name": "tester/mine", "cameras": ["scene"]}]}
+    show = ["robots", "custom", "armCard", "armList", "presetDriver", "pickRobot"]
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        rebot = len(st.call("GET", "/api/state")[1]["robots"])  # its card follows robot_choices()' tiles
+        scenario = {
+            "script": "setup_wizard_v2.js",
+            "replies": {"GET /api/embodiments": embodiments},
+            "base": st.base,
+            "set": {"driver": "my_rebot.driver:Arm"},
+            "values": {"embodiment": "tester/mine"},
+            "press": [["robots", "button", rebot]],
+            "show": show,
+        }
+        picked = run_page(tmp_path, {**scenario, "click": ["pickRobot"]})
+        own = run_page(tmp_path, {**scenario, "after": [{"press": ["robots", "button", rebot + 1]}]})
+        detour = [{"press": ["robots", "button", 0]}, {"press": ["robots", "button", rebot + 1]}]
+        by_way_of_yam = run_page(tmp_path, {**scenario, "after": detour})
+    ids = picked["ids"]
+    assert ids["robots"]["text"].endswith("Seeed reBotMy own robot") and ids["robots"]["on"] == ["Seeed reBot"]
+    assert not ids["custom"]["hidden"] and ids["armCard"]["hidden"] and not ids["presetDriver"]["hidden"]
+    assert ids["presetDriver"]["text"] == (
+        "Download the reBot's driver with Example driver (reBot), then choose it. It runs on Seeed's LeRobot driver. "
+        "Install it on the station, with ~/dream-env turned on:"
+        'Terminalpip install "dreamlabs[rebot]"'  # the command in a box of its own, its label first
+    )
+    sent = [r["body"] for r in picked["requests"] if r["key"] == "POST /api/robot"]
+    assert sent == [{"custom": {"ik_arm": "seeed_faas", "driver": "my_rebot.driver:Arm", "embodiment": "tester/mine"}}]
+    for page in (own, by_way_of_yam):
+        ids = page["ids"]
+        assert ids["robots"]["on"] == ["My own robot"] and not ids["armCard"]["hidden"] and ids["armList"]["hidden"]
+        assert ids["presetDriver"]["hidden"] and ids["pickRobot"]["blocked"]
+
+    saved = {
+        "body": "custom",
+        "custom": {"driver": "my_rebot.driver:Arm", "ik": "seeed_faas", "embodiment": "tester/mine"},
+    }
+    (tmp_path / "station.yaml").write_text(yaml.safe_dump(saved), encoding="utf-8")
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        rerun = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {"GET /api/embodiments": embodiments},
+                "base": st.base,
+                "show": show,
+            },
+        )
+    ids = rerun["ids"]
+    assert ids["robots"]["on"] == ["Seeed reBot"] and ids["armCard"]["hidden"] and not ids["pickRobot"]["blocked"]
+
+
+def test_set_it_up_myself_on_the_rebot_card_fills_in_its_arm_and_leaves_out_the_urdf_step(
+    tmp_path: pathlib.Path, platform: FakePlatform
+) -> None:
+    """Set it up myself on the Seeed reBot card gave My own robot's file, `custom.ik` a blank and a step making an arm
+    file from a URDF with `dreamcli tcp`, though the card had already picked dream's `seeed_faas`. The file now has
+    that arm filled in (GET /api/template's `ik`), the URDF step is left out, and the home pose is measured in step 3.
+    `ik` fills in a robot of your own's arm only."""
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        rebot = len(st.call("GET", "/api/state")[1]["robots"])  # its card follows robot_choices()' tiles
+        assert st.call("GET", "/api/template?body=yam&ik=seeed_faas")[0] == 400
+        shown = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {},
+                "base": st.base,
+                "after": [{"click": "waySelf"}, {"press": ["robots", "button", rebot]}],
+                "show": ["robots", "selfBox", "selfYaml", "selfTcp", "homeStep"],
+            },
+        )
+    ids = shown["ids"]
+    assert shown["errors"] == [], shown
+    assert ids["robots"]["on"] == ["Seeed reBot"] and not ids["selfBox"]["hidden"]
+    assert yaml.safe_load(ids["selfYaml"]["text"])["custom"]["ik"] == "seeed_faas"
+    assert ids["selfTcp"]["hidden"] and ids["homeStep"]["text"] == "3"
 
 
 def test_the_driver_is_picked_on_the_station_and_dreams_arm_by_its_plain_name(
@@ -3080,6 +3492,45 @@ def test_the_redesigned_page_sets_up_one_so101_arm_with_its_file_and_two_cameras
     assert not found["ids"]["armsDone"]["hidden"]
 
 
+def test_the_scan_names_the_programs_holding_a_camera_and_the_page_shows_them(
+    tmp_path: pathlib.Path, platform: FakePlatform
+) -> None:
+    holder = camera_users.CameraUser("/dev/video0", 1234, "zoom", "/opt/zoom/zoom")
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.call("GET", "/api/scan")[1]["camera_users"] == [], "nothing holds a camera here"
+        st.server.camera_users = lambda: [holder]
+        scan = st.call("GET", "/api/scan")[1]
+    assert scan["camera_users"] == [
+        {"device": "/dev/video0", "pid": 1234, "name": "zoom", "command": "/opt/zoom/zoom"}
+    ]
+    shown = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": {
+                "GET /api/scan": {"arms": [], "cameras": [], "others": [], "camera_users": scan["camera_users"]}
+            },
+            "call": "shootAll",
+            "show": ["camBusy", "camBusyText"],
+        },
+    )
+    assert not shown["ids"]["camBusy"]["hidden"]
+    assert (
+        shown["ids"]["camBusyText"]["text"]
+        == "zoom (pid 1234) has /dev/video0 open. Close it, then take the pictures again."
+    )
+    free = run_page(
+        tmp_path,
+        {
+            "script": "setup_wizard_v2.js",
+            "replies": {"GET /api/scan": {"arms": [], "cameras": [], "others": [], "camera_users": []}},
+            "call": "shootAll",
+            "show": ["camBusy"],
+        },
+    )
+    assert free["ids"]["camBusy"]["hidden"]
+
+
 def test_the_redesigned_page_has_every_element_the_wizard_script_uses() -> None:
     """The redesign runs its own script, `setup_wizard_v2.js`: every id it looks up is on the redesigned page, and so
     is each of its seven steps with the chip and summary the script fills."""
@@ -3374,12 +3825,14 @@ def test_kept_copy_names_the_file_only_when_the_number_of_arms_changes(tmp_path:
 
 def test_the_done_screen_has_a_dry_run_with_the_page_of_what_the_model_sees_before_the_station() -> None:
     """Both pages' Done screen leads with a dry run that opens the page of what the model sees (`--dry-run --view`,
-    naming a model on any robot but a YAM) and the checks to make on it, before `dreamcli robot up`."""
+    naming a model on any robot but a YAM) and the checks to make on it, before `dreamcli robot up`; on the
+    redesigned page a restart comes first while the arm names wait for it
+    (test_setup_complete_says_to_restart_before_the_robot_while_the_arm_names_wait_for_it)."""
     for script in ("setup_wizard.js", "setup_wizard_v2.js"):
-        done = setup_wizard._package_text(script).split("function nextSteps()", 1)[1].split("\n}\n", 1)[0]
+        done = setup_wizard._package_text(script).split("function nextSteps(", 1)[1].split("\n}\n", 1)[0]
         view = done.index('dreamcli robot run${model} --task "<what to do>" --dry-run --view')
         assert view < done.index('"dreamcli robot up --view"'), script
-        assert "First, check what the model sees" in done and "joints are in radians" in done, script
+        assert ", check what the model sees" in done and "joints are in radians" in done, script
         assert """const model = S.pick === "yam" ? "" : ' --checkpoint "<your model>"';""" in done, script
 
 

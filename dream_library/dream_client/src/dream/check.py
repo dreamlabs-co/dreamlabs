@@ -71,7 +71,7 @@ import numpy as np
 
 from dream import _window, check_arm, check_loop, check_model, input_check
 from dream.debug_view import DebugView
-from dream.errors import DreamAuthError, DreamBadRequest, DreamConfigError, DreamError
+from dream.errors import DreamAuthError, DreamBadRequest, DreamConfigError, DreamError, message_of
 
 __all__ = ["MODEL_LIMIT", "ask_inputs", "loop_verdict", "main", "model_verdict"]
 
@@ -128,11 +128,11 @@ def model_verdict(
         (`DA-1000`), no verdict on the model.
     """
     if isinstance(error, DreamBadRequest):
-        return f"{REFUSED} {error}"
+        return f"{REFUSED} {message_of(error)}"
     if isinstance(error, DreamAuthError):
-        return f"{UNASKED} {error}"
+        return f"{UNASKED} {message_of(error)}"
     if error is not None:
-        return f"MODEL:  PROBLEM the model answered {len(chunks)} of {MOMENTS} calls, then: {error}"
+        return f"MODEL:  PROBLEM the model answered {len(chunks)} of {MOMENTS} calls, then: {message_of(error)}"
     miss: dict[str, float] = {}
     hold: dict[str, float] = {}
     for got, want in chunks:
@@ -174,7 +174,7 @@ def model_line(
         check_model.readable(session, episode)
         chunks, error = ask_model(session, checkpoint, cameras, poses, yam, episode)
     except DreamError as failure:
-        return f"{UNASKED} {failure}"
+        return f"{UNASKED} {message_of(failure)}"
     except check_model.Unreadable as failure:
         return f"{UNREAD} {failure}"
     return model_verdict(chunks, error)

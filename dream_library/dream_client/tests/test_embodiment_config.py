@@ -796,7 +796,7 @@ def test_c07w_a_rotation_that_is_not_one_and_an_answer_without_a_slot_are_refuse
 
     with dream._open_policy({**connection, "embodiment": config}) as client:
         with pytest.raises(
-            DreamObservationError, match=r"^observation state part 'l_rot': a quaternion has length zero"
+            DreamObservationError, match=r"(?m)^observation state part 'l_rot': a quaternion has length zero"
         ):
             client.get_action({**observation, "state.l_rot": [0, 0, 0, 0]})
     assert server.requests == []
@@ -900,7 +900,7 @@ def test_c07u_a_robot_whose_parts_are_withheld_is_refused_at_policy_naming_it_an
 
     with pytest.raises(DreamConfigError) as refused:
         client.policy({"checkpoint": FT_CHECKPOINT})
-    assert str(refused.value) == (
+    assert dream.errors.message_of(refused.value) == (
         f"checkpoint {FT_CHECKPOINT!r} was trained on robot {FT_EMBODIMENT_ID!r}, registered with parts (what each "
         "part of its state and action is), which the platform lists only to the account that registered it, on a "
         "current client; pass that robot's embodiment config, the dict add_embodiment() took, as "

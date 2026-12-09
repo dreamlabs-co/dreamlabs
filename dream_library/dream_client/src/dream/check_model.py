@@ -41,7 +41,7 @@ import numpy as np
 
 from dream import _window
 from dream.check_loop import HORIZON, PLAN_HZ, Line, _kind
-from dream.errors import DreamError, DreamServerError
+from dream.errors import DreamError, DreamServerError, message_of
 
 __all__ = ["CHECKS", "Episode", "Unreadable", "judge", "main", "read_episode", "readable"]
 
@@ -490,7 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 action = ask(client, episode, embodiment["state"], row, ticks[row], frames)
             except DreamError as failure:
-                stopped = str(failure)
+                stopped = message_of(failure)
                 break
             got = predicted(action, list(embodiment["action"]))
             chunks.append((got, {part: recorded(episode, embodiment["action"][part], row) for part in got}))

@@ -31,8 +31,8 @@ file written by hand: it answers #TCP_ROUTES alone and needs no key.
 | `GET /api/state` | the robots to pick, the file and what it holds, the account, defaults, the pick so far, version |
 | `GET /api/status` | the session (#robots.setup_session.Session.status), the wiggle, cameras, the arms now; polled |
 | `GET /api/scan` | arm adapters that fit the robot, other devices, cameras, typed ones (SetupServer.scan_devices) |
-| `GET /api/udev_rule` | the rule naming the found arms' CAN links by serial, or 400 |
-| `GET /api/template?body=` | `{"yaml"}`: the station file to fill in by hand, Set it up myself (template()) |
+| `GET /api/udev_rule` | the rule naming the found arms' CAN links by serial, if installed and in effect, or 400 |
+| `GET /api/template?body=&ik=` | `{"yaml"}`: the file to fill in by hand, Set it up myself (template()) |
 | `GET /api/preview?source=&value=&width=&height=&fps=` | one JPEG from that camera, or 400 |
 | `GET /api/cameras/frame?role=&view=` | the latest JPEG of an open role: `live`, or `model` (as sent) |
 | `GET /api/reference?role=&episode=` | the reference frame for a role: the operator's dataset, else our YAM sample |
@@ -117,6 +117,7 @@ import robots
 from robots import (
     adapter,
     beta_robots,
+    camera_users,
     config,
     errors,
     feetech,
@@ -300,7 +301,7 @@ ADAPTER_HINTS: dict[str, str] = {
 }
 
 
-def template(body: str) -> str:
+def template(body: str, ik: str = "") -> str:
     """The station file of "Set it up myself", to fill in by hand.
 
     It is what Save writes for that body (build_config()), with every value the steps measure or pick left as
@@ -308,14 +309,18 @@ def template(body: str) -> str:
     `dreamcli robot up` read it as they read a file the wizard wrote.
 
     @param body A body the page offers: one of #robots.setup_session.robot_choices(), or `custom`.
+    @param ik For `custom`, dream's model of the arm when the page already knows it (the Seeed reBot card's
+        `seeed_faas`), or empty to leave `custom.ik` blank.
     @return The file's text.
-    @throws ValueError The page offers no such body.
+    @throws ValueError The page offers no such body, or `ik` names an arm for a body other than `custom`.
     """
+    if ik and body != config.CUSTOM_BODY:
+        raise ValueError(f"an arm ({ik!r}) is filled in only for {config.CUSTOM_BODY!r}, not {body!r}")
     blank = TEMPLATE_BLANK
     embodiment = f"{blank}_USERNAME/{blank}_EMBODIMENT"
     ours = {robot.body: robot for robot in setup_session.robot_choices()}
     if body == config.CUSTOM_BODY:
-        custom = config.CustomConfig(driver="my_robot.py:Arm", ik=f"{blank}_ARM", embodiment=embodiment)
+        custom = config.CustomConfig(driver="my_robot.py:Arm", ik=ik or f"{blank}_ARM", embodiment=embodiment)
         robot = setup_session.Robot(body, "My own robot", custom.ik, adapter.ZERO_SHOT_CAMERAS, custom=custom)
     elif body == "so101":
         robot = dataclasses.replace(ours[body], roles=adapter.ZERO_SHOT_CAMERAS, embodiment=embodiment)
@@ -875,6 +880,7 @@ class SetupServer:
         self.gripper_to_mit = gripper_to_mit or switch_gripper_to_mit
         self.held_calibration = held_calibration or (lambda port: feetech.held_calibration(port, so101.JOINTS))
         self.preview = preview or setup_devices.preview_jpeg
+        self.camera_users: Callable[[], list[camera_users.CameraUser]] = camera_users.users
         self._ask_models = ask_models or (lambda: account_client(account).get_models())
         self._ask_embodiments = ask_embodiments or (lambda: account_client(account).get_embodiments())
         self._add_embodiment = add_embodiment or (
@@ -977,6 +983,9 @@ class SetupServer:
         shown in the page's footer), and `tool`: `wizard` here, `tcp` for `dreamcli tcp` (TcpServer.state()).
 
         `station_name` is the name Save registers the station under (the box's hostname, register_robot()).
+        `over_ssh` is whether setup runs in an ssh session (#robots.setup_devices.over_ssh()), which a camera it may
+        not open is explained by, and `multiplexer` the tmux or screen it runs in, if any
+        (#robots.setup_devices.multiplexer()), outside which it must be started again to open one.
 
         @return The dict; the key and the model are never sent to the page.
         """
@@ -1019,6 +1028,8 @@ class SetupServer:
             "credentials_path": str(self.account.path),
             "agent_running": self.agent_running(),
             "station_name": socket.gethostname(),
+            "over_ssh": setup_devices.over_ssh(),
+            "multiplexer": setup_devices.multiplexer(),
             "gripper_switch": setup_gripper_mit(),
             "so101_match": setup_so101_match(),
             # Saved this run: a page opened again goes back to Save station rather than to the steps before it.
@@ -1163,7 +1174,8 @@ class SetupServer:
             try:
                 self._models = self._ask_models()
             except dream.DreamError as exc:
-                raise ValueError(f"could not list the models your account can run: {exc}") from exc
+                why = dream.errors.message_of(exc)
+                raise ValueError(f"could not list the models your account can run: {why}") from exc
         return self._models
 
     def account_embodiments(self) -> list[Embodiment]:
@@ -1316,7 +1328,9 @@ class SetupServer:
         """What `/api/scan` answers: the devices that can be the picked robot's arms, every other one, the cameras.
 
         @return `robots.setup_devices.scan()` with `arms` cut to the devices that fit the robot, and the arms and
-            cameras the operator typed (type_arm(), type_camera()) after the ones found.
+            cameras the operator typed (type_arm(), type_camera()) after the ones found; and `camera_users`, the other
+            programs holding a camera open (`robots.camera_users.users()`, `[{"device", "pid", "name", "command"}]`),
+            which the camera step names so the operator can close them.
         """
         found = self.scan()
         robot = self.session.robot
@@ -1325,7 +1339,13 @@ class SetupServer:
         if robot is not None and robot.body == "yam":
             arms = [self._with_gripper_mode(device) for device in arms]
         self.devices = arms + self.typed["arms"]
-        return {**found, "arms": self.devices, "cameras": found["cameras"] + self.typed["cameras"], "others": others}
+        return {
+            **found,
+            "arms": self.devices,
+            "cameras": found["cameras"] + self.typed["cameras"],
+            "others": others,
+            "camera_users": [dataclasses.asdict(user) for user in self.camera_users()],
+        }
 
     def _with_gripper_mode(self, device: dict[str, Any]) -> dict[str, Any]:
         """A YAM adapter with its gripper motor's mode, so the page can show the fix for one not in MIT mode.
@@ -1618,7 +1638,8 @@ class SetupServer:
         """The udev rule for the arms found so far on CAN links, with the names in effect now.
 
         @return `robots.setup_devices.can_udev_rule()` plus `in_effect`: whether each found arm's link already has its
-            name.
+            name; and `installed`: whether the rule file holds this rule (robots.setup_devices.udev_rule_installed()),
+            without which a restart gives no names.
         @throws ValueError No arm on a CAN link is found yet.
         """
         session = self.session
@@ -1626,6 +1647,7 @@ class SetupServer:
         can = {side: device for side, device in found.items() if device["kind"] == "can" and device["usb"]}
         rule = setup_devices.can_udev_rule(can)
         rule["in_effect"] = {side: device["open"] == setup_devices.CAN_LINKS[side] for side, device in can.items()}
+        rule["installed"] = setup_devices.udev_rule_installed(rule["rule"])
         return rule
 
     def _camera_rows(self, body: Any) -> list[dict[str, Any]]:
@@ -1824,7 +1846,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             elif url.path == "/api/reference_arm":
                 self._reply_json(200, setup_view.reference())
             elif url.path == "/api/template":
-                self._reply_json(200, {"yaml": template(_query(query, "body"))})
+                self._reply_json(200, {"yaml": template(_query(query, "body"), _query(query, "ik", ""))})
             elif url.path == "/api/files":
                 self._reply_json(200, setup_files.folder(pathlib.Path(_query(query, "dir"))))
             elif url.path == "/api/classes":

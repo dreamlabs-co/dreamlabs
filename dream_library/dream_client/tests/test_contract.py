@@ -628,6 +628,25 @@ def test_c37_over_cap_says_the_budget_cap_not_the_key(
     assert "revoked" not in message and "another site" not in message
 
 
+def test_c37_no_credits_says_the_credits_ran_out_not_the_key(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]
+) -> None:
+    """C-37: a key refused `no_credits` says the account's prepaid credits ran out and how to add more, not that the
+    key may be from another site, mistyped or revoked."""
+    server.fail_next("DA-1000", "no_credits")
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    message = str(refused.value)
+    assert (refused.value.code, refused.value.reason) == ("DA-1000", "no_credits")
+    assert len(server.requests) == 1
+    assert "DA-1000 UNAUTHORIZED (no_credits)" in message
+    assert "prepaid credits have run out" in message
+    assert "add credits, or turn on auto-reload, on the platform's Billing page" in message
+    assert "revoked" not in message and "another site" not in message and "budget cap" not in message
+
+
 # ----------------------------------------------------------------------------- episodes
 
 

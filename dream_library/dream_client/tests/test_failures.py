@@ -106,7 +106,7 @@ def test_f05_connection_refused(
         with pytest.raises(DreamProtocolError) as info:
             client.get_action(observation)
         assert time.perf_counter() - started < 1.0
-    assert str(info.value) == (
+    assert dream.errors.message_of(info.value) == (
         f"could not reach Dream Labs at https://127.0.0.1:{blackhole_port}: Connection refused; check this computer's "
         "internet connection, or the URL passed to the client"
     )

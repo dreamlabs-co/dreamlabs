@@ -103,6 +103,9 @@ _UNAUTHORIZED = "DA-1000"
 _BAD_REQUEST = "DA-4000"
 ## The `DA-1000` reason for a key its account's monthly budget cap paused; the key itself is fine.
 _OVER_CAP = "over_cap"
+
+## The `DA-1000` reason for a key its account's prepaid credits paused because they ran out; the key itself is fine.
+_NO_CREDITS = "no_credits"
 ## The bad request's reason for a checkpoint the key may not run.
 _UNKNOWN_CHECKPOINT = "unknown_checkpoint"
 ## The bad request's reason for a library the gateway refuses by the version it names
@@ -728,7 +731,8 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
     @param status The envelope: `code`, `name`, `reason`, `retryable`, `retry_after_s`, `detail`.
     @param called The gateway URL the request went to; a refused key names it and where it came from, then says
         the key may be from another site (`credentials.KEY_PER_SITE`), or, refused `over_cap`, that the account's
-        monthly budget cap paused it and how to raise it (`credentials.OVER_CAP`).
+        monthly budget cap paused it and how to raise it (`credentials.OVER_CAP`), or, refused `no_credits`, that the
+        account's credits ran out and how to add more (`credentials.NO_CREDITS`).
     @param checkpoint The model the request named; an unknown one is named, with where the valid ids are listed.
     @return The exception to raise; a library the gateway refused as outdated carries the command that installs the
         current one from the platform the credentials name.
@@ -746,6 +750,8 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
         where = credentials.describe_url(called)
         if reason == _OVER_CAP:
             return DreamAuthError(f"{message}; called {where}; {credentials.OVER_CAP}", code=code, reason=reason)
+        if reason == _NO_CREDITS:
+            return DreamAuthError(f"{message}; called {where}; {credentials.NO_CREDITS}", code=code, reason=reason)
         return DreamAuthError(f"{message}; called {where}; {credentials.KEY_PER_SITE}", code=code, reason=reason)
     if code == _BAD_REQUEST:
         if reason == _UNKNOWN_CHECKPOINT:

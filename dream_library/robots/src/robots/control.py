@@ -1461,7 +1461,12 @@ class ControlLoop:
             so_far = f" {self._failed_refills} times in a row over {now_s - self._failing_since_s:.0f} s"
         when = "on the next due tick" if retry_after_s is None else f"after {retry_after_s:.1f} s"
         _log.warning(
-            "%sget_action %s%s, retrying %s: %s", waiting, "refused" if refused else "failed", so_far, when, exc
+            "%sget_action %s%s, retrying %s: %s",
+            waiting,
+            "refused" if refused else "failed",
+            so_far,
+            when,
+            dream.errors.message_of(exc),
         )
 
     def _install_chunk(self, chunk: types.ActionChunk, now_s: float, elapsed_s: float) -> None:

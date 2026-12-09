@@ -779,7 +779,9 @@ def test_refill_error_stands_while_the_pool_warms_and_clears_when_a_chunk_lands(
 
     asyncio.run(scenario())
 
-    assert seen == ["DreamAPI refused the inference request: DA-2000 NO_CAPACITY (pool_warming)"] * 6 + [None, None]
+    # The station's error text, which the robot page shows: the plain line, then the refusal as the gateway gave it.
+    refused = "DreamAPI refused the inference request: DA-2000 NO_CAPACITY (pool_warming)"
+    assert seen == [f"{dream.errors.line_for('pool_warming', WARMING_RETRY_S)}\n{refused}"] * 6 + [None, None]
 
 
 def test_a_dreamapi_that_never_answers_stops_the_loop_after_first_chunk_timeout_s(

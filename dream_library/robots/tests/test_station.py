@@ -407,13 +407,17 @@ def test_an_unrecoverable_policy_error_ends_the_run_in_error_with_the_envelope(b
     asyncio.run(scenario())
 
 
-def test_a_run_refused_over_the_budget_cap_homes_the_arms_and_keeps_the_refusal(build: Callable[..., Station]) -> None:
-    """DreamAPI refusing `over_cap` ends the run like any refusal, then the station homes the arms itself, since no
-    run can start until the owner raises the cap and nobody may be watching; `last_error` still names the cap."""
-    over_cap = dream.DreamAuthError(
-        "DreamAPI refused the inference request: DA-1000 UNAUTHORIZED (over_cap)", code="DA-1000", reason="over_cap"
+@pytest.mark.parametrize("reason", ["over_cap", "no_credits"])
+def test_a_run_refused_for_money_homes_the_arms_and_keeps_the_refusal(
+    build: Callable[..., Station], reason: str
+) -> None:
+    """DreamAPI refusing `over_cap` (the budget cap) or `no_credits` (the credits ran out) ends the run like any
+    refusal, then the station homes the arms itself, since no run can start until the owner raises the cap or adds
+    credits and nobody may be watching; `last_error` still names the reason."""
+    refusal = dream.DreamAuthError(
+        f"DreamAPI refused the inference request: DA-1000 UNAUTHORIZED ({reason})", code="DA-1000", reason=reason
     )
-    parts = build(client_factory=lambda: conftest.FakeClient(horizon=4, raise_once=over_cap))
+    parts = build(client_factory=lambda: conftest.FakeClient(horizon=4, raise_once=refusal))
 
     async def scenario() -> None:
         written_before = {name: len(robot.commands) for name, robot in parts.robots.items()}
@@ -422,7 +426,7 @@ def test_a_run_refused_over_the_budget_cap_homes_the_arms_and_keeps_the_refusal(
         await wait_for(lambda: controller.state == station.IDLE and controller.last_error is not None, "homed")
         assert all(len(robot.commands) > written_before[name] for name, robot in parts.robots.items())
         assert parts.controller.last_error is not None
-        assert parts.controller.last_error["error_code"] == "over_cap"
+        assert parts.controller.last_error["error_code"] == reason
 
     asyncio.run(scenario())
 

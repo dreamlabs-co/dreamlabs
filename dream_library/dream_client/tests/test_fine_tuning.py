@@ -314,7 +314,7 @@ def test_create_with_use_eef_refuses_a_joints_only_body_before_anything_is_queue
 ) -> None:
     with pytest.raises(DreamConfigError) as refused:
         fine_tuning.create("alice/towels", "towels", use_eef=True, api_key=KEY)
-    assert str(refused.value) == (
+    assert dream.errors.message_of(refused.value) == (
         "alice/towels: use_eef needs the state part 'right_eef_xyz' (3 wide); the embodiment config has no such "
         "state part."
     )
@@ -333,7 +333,7 @@ def test_use_eef_on_a_body_with_parts_passes_only_when_its_parts_train_the_gripp
     fine_tuning.check_eef("alice/pose-towels", api_key=KEY)
     with pytest.raises(DreamConfigError) as refused:
         fine_tuning.create("alice/kinds-towels", "kinds", use_eef=True, api_key=KEY)
-    assert str(refused.value) == (
+    assert dream.errors.message_of(refused.value) == (
         "alice/kinds-towels: its robot's parts leave the gripper poses recorded, not trained, so it cannot take "
         "use_eef; leave use_eef out and the parts decide it."
     )

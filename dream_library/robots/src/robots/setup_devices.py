@@ -35,11 +35,12 @@ import logging
 import os
 import pathlib
 import re
+import shlex
 import time
 from typing import Any
 
+from robots import camera_users, config, errors, robstride, user_class
 from robots import cameras as camera_module
-from robots import config, errors, robstride, user_class
 
 ## Where the kernel lists network interfaces; a CAN link's `type` file reads `280` (ARPHRD_CAN).
 NET_DIR = pathlib.Path("/sys/class/net")
@@ -84,6 +85,12 @@ CAMERA_SOURCES = tuple(CAMERA_KEYS)
 ## The kind, bus and `bound` of a device the operator typed (typed_arm(), typed_camera()): every robot's driver may
 ## open a typed arm.
 TYPED = "typed"
+
+## What sshd sets in a session it opened: setup run from one is not the account logged in at the computer's desktop.
+SSH_ENV_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+
+## What a terminal multiplexer sets in the shells it runs, and its name (multiplexer()).
+MULTIPLEXER_ENV_KEYS = (("TMUX", "tmux"), ("STY", "screen"))
 
 ## Reads attempted on a V4L2 node before it is declared to deliver nothing (a RealSense depth node looks like this).
 PREVIEW_READ_ATTEMPTS: int = 10
@@ -143,6 +150,7 @@ def typed_arm(address: str) -> dict[str, Any]:
         "detail": "Typed: your arm's driver opens it as written",
         "state": None,
         "via": None,
+        "up_command": None,
     }
 
 
@@ -242,7 +250,9 @@ def arm_adapters(
     @param links can_links().
     @param adapters serial_adapters().
     @param daemons The `slcand`s running.
-    @return `[{"id", "kind", "bus", "open", "serial", "usb", "label", "detail", "state", "via"}]`.
+    @return `[{"id", "kind", "bus", "open", "serial", "usb", "label", "detail", "state", "via", "up_command"}]`.
+        `up_command` is the shell line that brings the entry's CAN link up when that link is not up (the link an
+        `slcand` made, for a CANable it holds), else None.
     """
     states = {link["name"]: link["state"] for link in links}
     holders = {daemon.tty: daemon for daemon in daemons}
@@ -275,6 +285,8 @@ def arm_adapters(
                     "detail": detail,
                     "state": state,
                     "via": via,
+                    # slcand set the link's bitrate when it made the link, so only the up is left to do.
+                    "up_command": f"sudo ip link set {shlex.quote(via)} up" if via and state != "up" else None,
                 }
             )
         else:
@@ -293,6 +305,7 @@ def arm_adapters(
                     "detail": adapter["path"],
                     "state": None,
                     "via": None,
+                    "up_command": None,
                 }
             )
     can_serials = [link["serial"] for link in links]
@@ -321,6 +334,7 @@ def arm_adapters(
                 "detail": f"CAN link {link['name']}, {link['state']}",
                 "state": link["state"],
                 "via": None,
+                "up_command": _link_up_command(link["name"]) if link["state"] != "up" else None,
             }
         )
     return sorted(found, key=lambda device: (device["bus"], device["kind"] != "can", device["id"]))
@@ -337,7 +351,9 @@ def cameras() -> list[dict[str, Any]]:
     @return `[{"source", "value", "label", "bound"}]`: `source` and `value` as a camera entry takes them, `bound` is
         `serial` (the camera's own) or `port` (keep it in this USB port). A RealSense also has `usb`, the link it
         enumerated at (`"3.2"`, `"2.1"`, None when librealsense does not say), and `usb_warning`, what the page says
-        about a USB2 link, which cannot carry its 1280x720 colour stream at 30 fps, else None.
+        about a USB2 link, which cannot carry its 1280x720 colour stream at 30 fps, else None. Any other camera also
+        has `access_denied`: True when this account may not open its node (camera_access_help()), which the scan
+        reads without opening anything, so the page can say so in place of the picture.
     """
     realsense = _realsense_devices()
     found = [
@@ -365,9 +381,20 @@ def cameras() -> list[dict[str, Any]]:
         # Identical webcams can share one serial and one by-id link: only the USB port tells them apart.
         unique = node["by_id"] is not None and node["serial"] and serials.count(node["serial"]) == 1
         if unique:
-            found.append({"source": "device", "value": node["by_id"], "label": node["name"], "bound": "serial"})
+            value, bound = node["by_id"], "serial"
         elif node["by_path"] is not None:
-            found.append({"source": "device", "value": node["by_path"], "label": node["name"], "bound": "port"})
+            value, bound = node["by_path"], "port"
+        else:
+            continue
+        found.append(
+            {
+                "source": "device",
+                "value": value,
+                "label": node["name"],
+                "bound": bound,
+                "access_denied": _access_denied(value),
+            }
+        )
     return found
 
 
@@ -384,7 +411,9 @@ def explain(exc: BaseException) -> str:
         link = link.__cause__ or link.__context__
     codes = {getattr(item, attr, None) for item in chain for attr in ("errno", "error_code")}
     text = " ".join(str(item) for item in chain).lower()
-    again = "then click Scan again"
+    # Neither page has a button by one name for this (Start over on the redesigned page, Close the arms and look
+    # again on the classic one), so the sentence names the action.
+    again = "then find the arms again"
     if isinstance(exc, errors.ConfigError):
         return str(exc)
     if errno.ENETDOWN in codes or "network is down" in text:
@@ -455,9 +484,16 @@ def can_udev_rule(arms: dict[str, dict[str, Any]]) -> dict[str, Any]:
     serial the other adapter shares (a batch of clones), can only be named by its USB port (`KERNELS`), and the reply
     says so: keep it in that port.
 
+    The rule names a link only when the link is added, so its commands come in two parts, split at the reboot that
+    adds the links again: run before it, the second part would look for names no link has yet. After the reboot only
+    the names need checking: `dreamcli robot run` and `dreamcli robot up` bring each link up themselves
+    (`robots.cli.bring_up_links()`).
+
     @param arms Per side found so far (`left`, `right`), the arm_adapters() entry of a CAN adapter.
-    @return `{"path", "rule", "install", "by_port"}`: where the rule goes, its text, the shell commands that install
-        it, and the sides named by port.
+    @return `{"path", "rule", "before_reboot", "after_reboot", "links", "install", "by_port"}`: where the rule goes,
+        its text, the shell commands that install it, the command that lists the CAN links after the reboot, the
+        names it should list (one per side, in side order), the classic page's one block (the install, the reboot
+        named, the list, and a line per link that brings it up), and the sides named by port.
     @throws ValueError No arm is given, a side is not left or right, an adapter is not a CAN link, a serial or port
         carries a character a kernel name does not, or both sides are the same adapter.
     """
@@ -483,15 +519,24 @@ def can_udev_rule(arms: dict[str, dict[str, Any]]) -> dict[str, Any]:
             by_port.append(side)
         lines.append(f'SUBSYSTEM=="net", ACTION=="add", KERNEL=="can*", {match}, NAME="{CAN_LINKS[side]}"')
     rule = "\n".join(lines) + "\n"
-    install = (
-        f"sudo tee {UDEV_RULE_PATH} > /dev/null <<'EOF'\n{rule}EOF\n"
-        "sudo udevadm control --reload-rules\n"
-        "# the names take effect at the next reboot (a replug resets the arms' CAN bus); after it, check them:\n"
-        "ip -br link show type can\n"
+    before_reboot = f"sudo tee {UDEV_RULE_PATH} > /dev/null <<'EOF'\n{rule}EOF\nsudo udevadm control --reload-rules\n"
+    after_reboot = "ip -br link show type can\n"
+    bring_up = (
         "# a link comes up down; bring each up that is not up yet (dreamcli robot up does this too):\n"
         + "".join(_link_up(CAN_LINKS[side]) for side in sides)
     )
-    return {"path": UDEV_RULE_PATH, "rule": rule, "install": install, "by_port": by_port}
+    reboot_note = (
+        "# the names take effect at the next reboot (a replug resets the arms' CAN bus); after it, check them:\n"
+    )
+    return {
+        "path": UDEV_RULE_PATH,
+        "rule": rule,
+        "before_reboot": before_reboot,
+        "after_reboot": after_reboot,
+        "links": [CAN_LINKS[side] for side in sides],
+        "install": before_reboot + reboot_note + after_reboot + bring_up,
+        "by_port": by_port,
+    }
 
 
 def _link_up(link: str) -> str:
@@ -506,8 +551,104 @@ def _link_up(link: str) -> str:
     @param link The link's name, e.g. `can_follower_l`.
     @return One line, ending in a newline.
     """
-    up = f"sudo ip link set {link} down && sudo ip link set {link} up type can bitrate {robstride.BITRATE}"
+    up = _link_up_command(link)
     return f"grep -qxE 'up|unknown' /sys/class/net/{link}/operstate && echo '{link} is already up' || {{ {up}; }}\n"
+
+
+def _link_up_command(link: str) -> str:
+    """The commands that bring a CAN link that is not up up, at the arms' bitrate: down first, then up.
+
+    A link a bus fault left set up keeps its UP flag and refuses the bitrate alone as busy, so the down comes first;
+    on a link that is plainly down it changes nothing. The name is quoted for the shell, as the kernel lets a link's
+    name hold characters a shell reads.
+
+    @param link The link's name, e.g. `can0`.
+    @return The commands, on one line, with no newline.
+    """
+    name = shlex.quote(link)
+    return f"sudo ip link set {name} down && sudo ip link set {name} up type can bitrate {robstride.BITRATE}"
+
+
+def udev_rule_installed(rule: str) -> bool:
+    """Whether #UDEV_RULE_PATH holds this rule, which is whether its install command has run.
+
+    Every account may read udev's rules. Lines are compared stripped, blank ones left out, so a rule pasted with other
+    line endings or spaces still counts.
+
+    @param rule can_udev_rule()'s `rule`.
+    @return True when the file's rule lines are this rule's; False when they differ (a rule for adapters that were
+        replaced since), or the file is missing or can't be read.
+    """
+    try:
+        text = pathlib.Path(UDEV_RULE_PATH).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return _rule_lines(text) == _rule_lines(rule)
+
+
+def _rule_lines(text: str) -> list[str]:
+    """A rule file's lines, stripped, without the blank ones."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _access_denied(node: str) -> bool:
+    """Whether this account may not open a camera's node that is there.
+
+    Over ssh, or with nobody at the desktop, a node needs its group (camera_access_help()). A node that is gone is not
+    denied; opening it says it is gone.
+
+    @param node The node's path, or a link to it (`/dev/v4l/by-id/...`).
+    @return True when the node is there and this user may not read and write it.
+    """
+    return os.path.exists(node) and not os.access(node, os.R_OK | os.W_OK)
+
+
+def over_ssh() -> bool:
+    """Whether setup runs in a session sshd opened (#SSH_ENV_KEYS): what a camera it may not open turns on.
+
+    Only the account logged in at the computer's own desktop gets a camera node's seat ACL; any other session, an ssh
+    one most often, opens a camera only through the node's group, `video`.
+
+    @return True when sshd opened the session.
+    """
+    return any(os.environ.get(key) for key in SSH_ENV_KEYS)
+
+
+def multiplexer() -> str | None:
+    """The terminal multiplexer setup runs in (#MULTIPLEXER_ENV_KEYS), if any.
+
+    Every shell in one gets the groups its server started with, so a group added to the account since reaches setup
+    started in it only once it quits.
+
+    @return `tmux` or `screen`; None outside both.
+    """
+    return next((name for key, name in MULTIPLEXER_ENV_KEYS if os.environ.get(key)), None)
+
+
+def camera_access_help(ssh: bool, mux: str | None) -> str:
+    """What to do when this account may not open a camera: why, and the command to run.
+
+    The command names the account as `$USER`, which the shell it is pasted into fills with that session's account:
+    the one setup runs as, when it is run where setup was started. The group takes effect at the next login, so a new
+    session is enough and it says no reboot is needed. In a terminal multiplexer a new session is not enough (setup
+    started in it again still has the old groups), so it says to start setup outside it.
+
+    @param ssh Whether the session came in over ssh (over_ssh()).
+    @param mux The terminal multiplexer setup runs in (multiplexer()), or None.
+    @return The sentences.
+    """
+    outside = f" outside {mux}, which keeps the account's old groups until you quit it" if mux else ""
+    if ssh:
+        return (
+            "Can't open this camera over ssh: an account connected over ssh can open a camera only if it's in the "
+            "video group. Run sudo usermod -aG video $USER in this ssh session, then close it, connect again and "
+            f"restart dreamcli setup{outside}. You don't need to restart the computer."
+        )
+    return (
+        "Can't open this camera: only the account logged in at this computer's desktop can open a camera without "
+        "being in the video group. Run sudo usermod -aG video $USER as the account running setup, then log out and "
+        f"back in and restart dreamcli setup{outside}. You don't need to restart the computer."
+    )
 
 
 def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> bytes:
@@ -520,7 +661,8 @@ def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> 
     @param height Frame height to request.
     @param fps Frame rate to request.
     @return The JPEG.
-    @throws ValueError The source is unknown, or the camera cannot be opened or delivers no frame.
+    @throws ValueError The source is unknown, this account may not open the camera's `/dev` node
+        (camera_access_help()), or the camera cannot be opened or delivers no frame.
     @throws ConfigError A camera class does not load.
     """
     import cv2
@@ -560,10 +702,13 @@ def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> 
         finally:
             rs.release()
     elif source == "device":
+        node = f"/dev/video{value}" if value.isdigit() else value
+        if node.startswith("/dev/") and _access_denied(node):  # a typed address can be a stream or a file
+            raise ValueError(camera_access_help(over_ssh(), multiplexer()))
         capture = cv2.VideoCapture(int(value) if value.isdigit() else value)
         try:
             if not capture.isOpened():
-                raise ValueError(f"{value}: cannot be opened by OpenCV")
+                raise ValueError(f"{value}: cannot be opened by OpenCV{in_use_note(value)}")
             # MJPG, as the station opens it (robots.cameras): uncompressed frames from three cameras overrun the one
             # USB 2 link a MakerMods stand's hub gives them all, and the next camera opened then sends nothing.
             capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*"MJPG"))
@@ -579,11 +724,25 @@ def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> 
     else:
         raise ValueError(f"unknown camera source {source!r}; one of {CAMERA_SOURCES}")
     if not ok or frame is None:
-        raise ValueError(f"{value}: delivers no frame")
+        raise ValueError(f"{value}: delivers no frame{in_use_note(value) if source == 'device' else ''}")
     encoded, data = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
     if not encoded:
         raise ValueError(f"{value}: the frame could not be encoded")
     return bytes(data.tobytes())
+
+
+def in_use_note(value: str) -> str:
+    """What to add to a camera that would not open or sent nothing: the program holding it, or the question.
+
+    @param value A camera entry's `value` for the `device` source.
+    @return `"; zoom (pid 1234) has /dev/video2 open: close it and try again"` when another program holds that
+        node (`robots.camera_users`), else `" (is another program, such as a video call, using it?)"`.
+    """
+    node = camera_users.node_of(value)
+    found = camera_users.users([node]) if node is not None else []
+    if found:
+        return f"; {camera_users.describe(found)}: close it and try again"
+    return " (is another program, such as a video call, using it?)"
 
 
 def _kernel_name(value: str, side: str) -> str:

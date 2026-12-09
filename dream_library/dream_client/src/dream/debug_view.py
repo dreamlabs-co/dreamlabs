@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from dream import _window
-from dream.errors import DreamError, DreamServerError
+from dream.errors import DreamError, DreamServerError, message_of
 
 if TYPE_CHECKING:
     from dream.facade import DreamClient
@@ -481,8 +481,8 @@ def _error(error: DreamError | None) -> dict[str, Any] | None:
     if error is None:
         return None
     if isinstance(error, DreamServerError):
-        return {"type": type(error).__name__, "code": error.code, "reason": error.reason, "message": str(error)}
-    return {"type": type(error).__name__, "code": None, "reason": None, "message": str(error)}
+        return {"type": type(error).__name__, "code": error.code, "reason": error.reason, "message": message_of(error)}
+    return {"type": type(error).__name__, "code": None, "reason": None, "message": message_of(error)}
 
 
 def _handler(view: DebugView) -> type[BaseHTTPRequestHandler]:

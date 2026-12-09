@@ -92,6 +92,7 @@ from dream.errors import (
     DreamProtocolError,
     DreamServerError,
     DreamUploadError,
+    message_of,
 )
 
 ## Seconds a call to the data service may take.
@@ -556,7 +557,7 @@ def _send_zip(zip_path: pathlib.Path, upload: dict[str, Any]) -> None:
 
 def _one_line(error: BaseException) -> str:
     """What an exception says, on one line of at most `_ERROR_LINE_MAX` characters; its type when it says nothing."""
-    text = " ".join(str(error).split()) or type(error).__name__
+    text = " ".join(message_of(error).split()) or type(error).__name__
     return text[:_ERROR_LINE_MAX]
 
 

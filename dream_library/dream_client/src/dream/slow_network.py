@@ -126,16 +126,17 @@ def warn(text: str) -> None:
     Never raises: a filter that turns warnings into errors (`-W error`) would otherwise throw away an action the call
     already holds, so an escalated warning is dropped here; the log line still records it.
 
-    @param text The warning's text, from message().
+    @param text The warning's text, from message(); the warning's line from `dream.errors.LINES` goes before it.
     """
-    _log.warning(text)
+    worded = f"{errors.line_for('DreamSlowNetworkWarning')}\n{text}"
+    _log.warning(worded)
     # Level 1 is this frame; walking out of the package one frame per level ends on the caller's line and its level.
     level, frame = 1, inspect.currentframe()
     while frame is not None and frame.f_code.co_filename.startswith(_PACKAGE_DIR):
         level, frame = level + 1, frame.f_back
     del frame  # a frame held in a local keeps its whole stack alive
     try:
-        warnings.warn(text, errors.DreamSlowNetworkWarning, stacklevel=level)
+        warnings.warn(worded, errors.DreamSlowNetworkWarning, stacklevel=level)
     except Warning:
         pass
 

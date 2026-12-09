@@ -20,6 +20,10 @@ the two errors only the dataset upload raises, are not in the `dream` namespace:
 One more type here is a warning, not an error: #DreamSlowNetworkWarning, issued (never raised) when the inference
 client's recent round trips stay slow. Its page says how to silence it.
 
+What an error says starts with one plain line for a person: what happened and what to do (#LINES, line_for()). The
+next line is what the client knew when it raised: for a refusal the answer's code, name, reason and detail, as before,
+so support can still read them; code that branches reads the attributes, never the text.
+
 @par Example
 ```python
 import time
@@ -38,13 +42,150 @@ def act(client, observation):
 ```
 """
 
+import math
+
+## The one line a person reads first, per error: keyed by the answer's `reason` for a refusal of get_action(), and by
+## the exception's class name for an error the client raises itself. `{wait}` is filled by line_for(). The refusals'
+## lines are the inference gateway's own words for each reason, as its error-code page shows them.
+LINES: dict[str, str] = {
+    # DA-0001: the session was replaced in the middle of an episode (#DreamSessionExpired).
+    "expired": "Things went quiet, so we paused. Park your robot safely and let's pick it back up.",
+    "unknown": (
+        "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "serve_died": (
+        "Something stopped on our side. Park your robot safely, then start a new run. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    # DA-1000: the API key was refused (#DreamAuthError).
+    "missing": "Knock knock, no key! Add your access key and let's get building.",
+    "unknown_key": "Hmm, we don't recognize that key. Copy the full key and give it another go.",
+    "disabled": "This key has been switched off. Make a new one and you're back to building.",
+    "no_credits": "You've run out of credits! Top up to keep building.",
+    "over_cap": "You've been busy! You've hit this month's spending limit. Raise it to keep building.",
+    "not_entitled": (
+        "That model isn't unlocked for you yet. Pick another, or ask for access at support@dreamlabs.co or on Discord."
+    ),
+    "region_not_supported": (
+        "We haven't landed in your country yet. Let us know you want in at support@dreamlabs.co or ask on Discord!"
+    ),
+    # DA-2000: no capacity for the request right now.
+    "pool_full": (
+        "Lots of robots are at work right now and we're at capacity. Please try again in {wait}. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    "pool_warming": (
+        "We're warming up your model. Please try again in {wait}. If you've been waiting for a long time, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "rate_limited": "You're moving faster than we can keep up with! Take a breath and try again in {wait}.",
+    "queue_timeout": (
+        "The line is long right now, and your request didn't get through. Please try again in {wait}. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    "max_serves": (
+        "No more seats for this model right now. Please try again in {wait}, or ask us for more room. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    # DA-4000: the request itself was refused (#DreamBadRequest).
+    "malformed": "What you sent doesn't quite fit this model. Check your setup and send it again.",
+    "instruction_refused": "We are putting your safety first! Try a different instruction or scene.",
+    "too_large": "That's more than we can carry at once. Send smaller pictures and try again.",
+    "unknown_op": "Your app asked for something we can't do yet. Update it and try again.",
+    "invalid_session_id": "We couldn't make sense of that one. Update your app and try again.",
+    "global_op_rejected": "That setting lives on our side. Update your app and try again.",
+    "unknown_checkpoint": "We looked everywhere and couldn't find that model. Check the name and try again.",
+    "client_outdated": "We've learned a lot since this version! Get the newest one and start again.",
+    # DA-5000: the model server failed the request.
+    "timeout": (
+        "The model needs a little more time on this one. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "error": (
+        "We tripped up on that one, our mistake. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "unreachable": (
+        "Our systems lost touch with each other for a moment. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "capacity": (
+        "We ran out of room, and our team is on it. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    # DA-6000: a fault on the Dream Labs side.
+    "internal": (
+        "Something broke on our side, not yours. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "store_write_failed": (
+        "Your run didn't save this time. Please try again in {wait}. For more help, email support@dreamlabs.co or "
+        "ask on Discord."
+    ),
+    "cannot_scale": (
+        "We couldn't get your model started, and that's on us. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "service_unavailable": (
+        "Your model is taking a short break on our side. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "connection_timed_out": (
+        "The connection dropped before we could finish. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    # Errors the client raises itself, with no answer behind them.
+    "DreamConfigError": "One setting doesn't look right. Fix it and you're back to building.",
+    "DreamObservationError": "Something's off in what your robot is sending. Please check it and try again.",
+    "DreamActionError": (
+        "The model's answer didn't come through this time. Please try again in {wait}. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "DreamTimeout": (
+        "That took longer than it should have. Please try again in {wait}. For more help, email support@dreamlabs.co "
+        "or ask on Discord."
+    ),
+    "DreamProtocolError": (
+        "We couldn't reach each other. Check your internet connection and try again. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "DreamDatasetError": (
+        "Your data needs a fix before we can learn from it. Check the note and send it again. Email "
+        "support@dreamlabs.co or ask on Discord for additional help."
+    ),
+    "DreamUploadError": (
+        "Your upload stopped partway. Send it again and we'll pick it up. For more help, email support@dreamlabs.co "
+        "or ask on Discord."
+    ),
+    "DreamSlowNetworkWarning": (
+        "Your connection is running slow, so your robot may move less smoothly. Check your network. For more help, "
+        "email support@dreamlabs.co or ask on Discord."
+    ),
+    "DreamError": "That's not something we support yet. Check the guide and try again.",
+}
+
 
 class DreamError(Exception):
     """Base of every error the client raises; also raised as itself when a client is used wrongly.
 
     Raised as itself for a call on a client after close(), and for a second call on one inference client while the
     first is still running: an inference client serves one thread, so use one client per thread.
+
+    `str(error)` is the error's line from #LINES, then on the next line the message it was raised with; an error with
+    no line is its message alone.
     """
+
+    def __str__(self) -> str:
+        """The error's line for a person, then the message it was raised with."""
+        message = super().__str__()
+        line = self._line()
+        if line is None:
+            return message
+        return f"{line}\n{message}" if message else line
+
+    def _line(self) -> str | None:
+        return line_for(type(self).__name__)
 
 
 class DreamConfigError(DreamError, ValueError):
@@ -133,7 +274,9 @@ class DreamServerError(DreamError, RuntimeError):
     - retryable: Whether the same call may be made again: as the model's answer says for get_action(), and True for an
       HTTP 5xx answer of the other calls.
     - retry_after_s: Seconds to wait before calling again, or None.
-    - message: The message; also what `str(error)` returns.
+    - message: The message, with the answer's code, name, reason and detail; `str(error)` is the reason's line from
+      #LINES (its wait from `retry_after_s`), then this on the next line, or this alone for an answer without a
+      reason.
     """
 
     def __init__(
@@ -159,13 +302,17 @@ class DreamServerError(DreamError, RuntimeError):
         self.retryable = retryable
         self.retry_after_s = retry_after_s
 
+    def _line(self) -> str | None:
+        return line_for(self.reason, self.retry_after_s) if self.reason else None
+
 
 class DreamAuthError(DreamServerError):
     """The API key was refused; never retryable: check the key, or the account, before calling again.
 
     From get_action() it is `DA-1000`, with `reason` `missing` (no key sent), `unknown_key` (mistyped or cut short),
     `disabled` (revoked, or the account suspended), `over_cap` (the account's spending this month passed its monthly
-    budget cap: raise it on the platform's Billing page) or `not_entitled` (the checkpoint is not available to run on
+    budget cap: raise it on the platform's Billing page), `no_credits` (the account's prepaid credits ran out: add
+    credits on the platform's Billing page) or `not_entitled` (the checkpoint is not available to run on
     this account). From the embodiment, dataset, fine-tuning and model calls it is HTTP 401 or 403, with `code`
     `invalid_api_key`, or `forbidden` when the account has no username yet: every embodiment, dataset and fine-tuning
     call needs one, so ask Dream Labs support to set it. Check `DREAM_API_KEY` (or the `api_key` argument) against the
@@ -233,3 +380,36 @@ class DreamSlowNetworkWarning(UserWarning):
     warnings.filterwarnings("ignore", category=dream.DreamSlowNetworkWarning)
     ```
     """
+
+
+def line_for(key: str, retry_after_s: float | None = None) -> str | None:
+    """The line a person reads first for one error, with its wait filled in.
+
+    @param key An answer's `reason` (`pool_full`), or the name of an error or warning class (`DreamTimeout`).
+    @param retry_after_s Seconds to wait, as the answer gave them; None says "a moment".
+    @return The line from #LINES, or None for a key it has no line for.
+    """
+    line = LINES.get(key)
+    return None if line is None else line.replace("{wait}", _wait_words(retry_after_s))
+
+
+def message_of(error: BaseException) -> str:
+    """What an error was raised with, without the line `str()` puts first.
+
+    For a sentence of the client's own that quotes an error after a colon, or a line sent to a service, where the
+    person's line would land in the middle.
+
+    @param error Any exception.
+    @return Its message, as `str()` gives it for an exception that is not a #DreamError.
+    """
+    return Exception.__str__(error)
+
+
+def _wait_words(retry_after_s: float | None) -> str:
+    """A wait in words, rounded up: "a moment" without one, whole seconds under a minute and a half, else minutes."""
+    if retry_after_s is None:
+        return "a moment"
+    seconds = max(1, math.ceil(retry_after_s))
+    if seconds < 90:
+        return "1 second" if seconds == 1 else f"{seconds} seconds"
+    return f"{math.ceil(seconds / 60)} minutes"

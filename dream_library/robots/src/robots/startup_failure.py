@@ -12,6 +12,8 @@ line starting with #MARKER, ahead of any traceback, and `robots.cli.robot_up()` 
 import logging
 from collections.abc import Iterable
 
+import dream
+
 from robots import cameras, config, errors
 
 ## The longest error the line carries.
@@ -53,6 +55,15 @@ def describe(exc: BaseException, cfg: config.AppConfig) -> dict[str, str]:
             "device": "an arm",
             "error": error,
             "fix": f"Check the arms' power, emergency stop and cables, {_AGAIN}",
+        }
+    if isinstance(exc, dream.DreamAuthError):
+        return {
+            "device": "the API key",
+            "error": error,
+            "fix": (
+                "Make a new key on the platform's API Keys page and write it with the lines its Setup API page "
+                f"gives, {_AGAIN}"
+            ),
         }
     if isinstance(exc, errors.ConfigError):
         return {

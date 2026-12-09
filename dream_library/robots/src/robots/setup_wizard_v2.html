@@ -103,6 +103,7 @@
         <div class="subcard reqblock" id="driverBox">
           <h3 class="ico ico-driver">Driver <span class="req" id="driverReq">Required</span></h3>
           <p class="help">The Python class that reads and moves one arm. Setup tests it against the arm model in the next steps.</p>
+          <div class="note hidden" id="presetDriver"></div>
           <div class="driverstart" id="customHelp">
             <p class="driverstart-title">Start your driver from these</p>
             <div class="actions"><a class="button" id="templateLink" href="/driver_template.py" target="_blank" rel="noopener">Driver template</a><a class="button" id="exampleLink" target="_blank" rel="noopener">Example driver (reBot)</a><a class="button" id="docsLink" target="_blank" rel="noopener">Your own robot (docs)</a></div>
@@ -255,7 +256,7 @@
         <p class="help">When the computer restarts, it can assign <code>can0</code> and <code>can1</code> in a different order, which swaps the left and right arms. This rule names each arm's connection after its adapter's serial number, so each arm keeps the same name.</p>
         <div class="pin"><span class="badge">1</span><div>Run this command on the robot's computer:</div></div>
         <div class="term"><div class="termhead"><span class="termlabel">Terminal</span><button type="button" class="copy" data-copy="udevText" aria-label="Copy to the clipboard" title="Copy"></button></div><pre><code id="udevText"></code></pre></div>
-        <div class="pin"><span class="badge">2</span><div>Keep going. The names take effect at the next reboot, so don't unplug the adapters: that resets the arms' CAN bus. If you replace an adapter, run the command again.</div></div>
+        <div class="pin"><span class="badge">2</span><div>Keep going, and don't unplug the adapters: that resets the arms' CAN bus. If you replace an adapter, run the command again.</div></div>
         <p class="note" id="udevNote"></p>
         <div class="startover"><button id="udevScan">Scan again</button></div>
       </div>
@@ -272,7 +273,8 @@
           <h3>Set up each camera</h3>
           <div class="camtools"><button class="linkish hidden" id="camAdvanced" aria-expanded="false" aria-controls="gallery">Advanced settings</button></div>
         </div>
-        <p class="help">Take a picture from every camera and give each one its role. Then line each camera up with the reference laid over its picture. Dream-1 is sensitive to where each wrist camera points.</p>
+        <p class="help">Take a picture from every camera and give each one its role. Then line each camera up with the reference laid over its picture. Dream-1 is sensitive to where each wrist camera points. Before you start, close any app that uses a camera, such as a video call, so setup can open every camera.</p>
+        <div class="banner bad hidden" id="camBusy" role="status"><span class="title">Another program is using a camera</span><span id="camBusyText"></span></div>
         <div class="banner refwarn hidden" id="refWarn" role="status">
           <span class="title">Showing a YAM example, not your training views</span>
           <span>We couldn't load the data <code id="refWarnModel"></code> was trained on. The example shows where cameras usually go. For an exact match, compare against your own dataset.</span>
@@ -301,6 +303,7 @@
           <p class="note">Enter any address OpenCV can open, like a network camera stream (rtsp://192.168.1.50/stream1) or a /dev/video path. For a camera that only its maker's SDK can read, enter your own class instead, as module:Class or my_cams.py:Class: Class(camera) opens it, read() returns (ok, frame) with a BGR picture, and release() closes it.</p>
           <div class="typed"><input id="typedCam" placeholder="rtsp://192.168.1.50/stream1" aria-label="Your camera's address or class"><button id="addCam">Add camera</button></div>
         </div>
+        <div class="banner hidden" id="camAccess" role="status"></div>
         <div class="err" id="camErr" role="alert"></div>
       </div>
       <div class="actions" id="camsActions"><button class="primary next blocked" id="camsDone">Continue</button><span class="note" id="camsDoneNeed" aria-live="polite"></span></div>

@@ -165,6 +165,13 @@ OVER_CAP = (
     "two minutes"
 )
 
+# How a key refused `no_credits` ends instead: the key is fine and on the right site; the account's prepaid credits
+# ran out. The same words as the gateway's help for `no_credits` (`shared/contracts/envelope.py`).
+NO_CREDITS = (
+    "the account's prepaid credits have run out, so its API keys are paused; add credits, or turn on auto-reload, on "
+    "the platform's Billing page, and the keys work again within about two minutes"
+)
+
 
 def describe_url(url: str, env: Mapping[str, str] | None = None) -> str:
     """Says where a URL the client called came from, for the message of an authentication failure.

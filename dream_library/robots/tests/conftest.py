@@ -746,3 +746,12 @@ def one_arm_offered(monkeypatch: pytest.MonkeyPatch) -> None:
     from robots import single_arm
 
     monkeypatch.setattr(single_arm, "offered", lambda platform_url: True)
+
+
+@pytest.fixture(autouse=True)
+def key_check_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every platform a test meets leaves the station's key check off (`robots.key_check.switched_on`), so no test
+    asks a real one; the tests of the check itself set it otherwise."""
+    from robots import key_check
+
+    monkeypatch.setattr(key_check, "switched_on", lambda platform_url: False)

@@ -219,7 +219,10 @@ def wrapped(cause: BaseException) -> Exception:
     ],
 )
 def test_a_failure_reads_as_what_happened_and_what_to_do(failure: BaseException, words: str) -> None:
-    assert words in setup_devices.explain(failure)
+    """Each sentence says what happened and the one thing to do, and none names a Scan again button: neither page has
+    one (the redesigned page's is Start over, the classic page's Close the arms and look again)."""
+    said = setup_devices.explain(failure)
+    assert words in said and "Scan again" not in said
 
 
 def test_cameras_are_named_by_serial_unless_they_have_none(tree: pathlib.Path) -> None:
@@ -237,6 +240,20 @@ def test_cameras_are_named_by_serial_unless_they_have_none(tree: pathlib.Path) -
     generic = str(tree / "v4l-by-path" / "pci-0000:00:14.0-usb-0:6:1.0-video-index0")
     assert sorted(by_value) == sorted([arducam, generic])
     assert by_value[arducam]["bound"] == "serial" and by_value[generic]["bound"] == "port"
+
+
+def test_a_camera_this_account_may_not_open_is_listed_as_denied(
+    tree: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A camera is listed whether or not this user may open it, and its picture then said only that it failed, with
+    the command to fix it in the sentence. The scan says which this user may not open (`access_denied`), read without
+    opening it, so the page can say so in the picture's place and give the command where it can be copied."""
+    arducam = str(tree / "v4l-by-id" / "usb-Arducam_CAM1-video-index0")
+    generic = str(tree / "v4l-by-path" / "pci-0000:00:14.0-usb-0:6:1.0-video-index0")
+    allowed = setup_devices.os.access
+    monkeypatch.setattr(setup_devices.os, "access", lambda path, mode: path != arducam and allowed(path, mode))
+    denied = {cam["value"]: cam["access_denied"] for cam in setup_devices.cameras() if cam["source"] == "device"}
+    assert denied == {arducam: True, generic: False}
 
 
 def test_a_realsense_says_its_usb_link_and_one_on_usb2_says_it_needs_a_usb3_port_and_cable(
@@ -326,6 +343,63 @@ def test_the_udev_rule_names_each_arm_after_its_adapters_serial() -> None:
     assert len(rule_lines(one)) == 1 and "next reboot" in one["install"] and "unplug" not in one["install"]
 
 
+def test_the_rules_commands_split_at_the_reboot_that_names_the_links() -> None:
+    """The rule names a link only when the link is added, at the next boot, so the check that looks for the new names
+    comes after the reboot, apart from the install: pasted with it, it asked for a link no one had named yet ("Cannot
+    find device can_follower_l"). After the reboot only the names need checking, which `links` gives: the robot
+    commands bring each link up themselves, so the bring-up lines (a grep or a down and an up per link, read as one
+    unclear block) are left to the classic page's one block, which is the install, the reboot named, the check and
+    the bring-ups, as before."""
+    made = setup_devices.can_udev_rule({"left": adapter("AAA111"), "right": adapter("BBB222", "1-3:1.0")})
+    before, after = made["before_reboot"], made["after_reboot"]
+    assert (
+        before
+        == f"sudo tee {made['path']} > /dev/null <<'EOF'\n{made['rule']}EOF\nsudo udevadm control --reload-rules\n"
+    )
+    assert after == "ip -br link show type can\n" and made["links"] == ["can_follower_l", "can_follower_r"]
+    reboot_note = (
+        "# the names take effect at the next reboot (a replug resets the arms' CAN bus); after it, check them:\n"
+    )
+    assert made["install"].startswith(before + reboot_note + after)
+    assert made["install"].count("sudo ip link set can_follower_l down && sudo ip link set can_follower_l up") == 1
+    assert made["install"].count("sudo ip link set can_follower_r down && sudo ip link set can_follower_r up") == 1
+    assert setup_devices.can_udev_rule({"right": adapter("BBB222")})["links"] == ["can_follower_r"]
+
+
+def test_a_link_that_is_not_up_carries_the_command_that_brings_it_up() -> None:
+    """Find adapters showed the bring-up command only inside its sentence; the scan gives it on its own, for the page
+    to show where it can be copied. A link a bus fault left set up keeps its UP flag and refuses the bitrate alone as
+    busy, so the down comes first; an slcand's link has its bitrate from slcand and only needs the up; a link name
+    the kernel allows but a shell reads is quoted."""
+    links = [
+        {"name": "can0", "state": "down", "usb": "1-2:1.0", "serial": "AAA111"},
+        {"name": "can1", "state": "up", "usb": "1-3:1.0", "serial": "BBB222"},
+        {"name": "can$(x)", "state": "down", "usb": None, "serial": None},
+        {"name": "can3", "state": "down", "usb": "1-4:1.0", "serial": "DEF"},
+    ]
+    canable = {
+        "path": "/dev/serial/by-id/usb-CANable_DEF-if00", "tty": "/dev/ttyACM4", "serial": "DEF", "usb": "1-4:1.0",
+        "product": "CANable", "slcan": True, "bound": "serial",
+    }  # fmt: skip
+    servo = {**canable, "path": "/dev/serial/by-id/usb-FTDI_X-if00", "tty": "/dev/ttyUSB0", "slcan": False}
+    held = [robstride.SlcanDaemon(7, "/dev/ttyACM4", "can3")]
+
+    def commands(found_links: list[dict[str, Any]]) -> dict[str, str | None]:
+        return {
+            arm["id"]: arm["up_command"] for arm in setup_devices.arm_adapters(found_links, [canable, servo], held)
+        }
+
+    up = "sudo ip link set {0} down && sudo ip link set {0} up type can bitrate 1000000"
+    assert commands(links) == {
+        "can-AAA111": up.format("can0"),
+        "can-BBB222": None,
+        "can-port-can$(x)": up.format("'can$(x)'"),
+        "slcan-DEF": "sudo ip link set can3 up",
+        "serial-usb-FTDI_X-if00": None,
+    }
+    assert commands([*links[:3], {**links[3], "state": "up"}])["slcan-DEF"] is None
+
+
 def test_a_missing_or_shared_serial_falls_back_to_the_port_and_says_so() -> None:
     shared = setup_devices.can_udev_rule(
         {"left": adapter("CLONE", "1-2:1.0", ident="a"), "right": adapter("CLONE", "1-3:1.0", ident="b")}
@@ -365,6 +439,114 @@ def test_preview_reports_a_camera_that_cannot_be_opened() -> None:
         setup_devices.preview_jpeg("usb", "x", 64, 48, 30)
 
 
+@pytest.mark.parametrize(
+    ("env", "over_ssh"),
+    [({"SSH_CONNECTION": "192.0.2.5 50122 192.0.2.9 22"}, True), ({"SSH_TTY": "/dev/pts/3"}, True), ({}, False)],
+)
+def test_over_ssh_is_whether_sshd_opened_the_session(
+    env: dict[str, str], over_ssh: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The camera help said "this user" and left out why: over_ssh() says whether sshd opened the session setup runs
+    in, which is why such an account needs the video group."""
+    for key in setup_devices.SSH_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert setup_devices.over_ssh() is over_ssh
+
+
+def test_the_camera_help_says_why_and_the_command_for_this_account_with_no_reboot() -> None:
+    """Over ssh the reason is the ssh session and the fix a new one; at a computer whose desktop has another account
+    logged in, the reason is that and the fix a new login. Either way the command is for `$USER`, the account of the
+    shell it is run in, and no reboot is needed."""
+    assert setup_devices.camera_access_help(True, None) == (
+        "Can't open this camera over ssh: an account connected over ssh can open a camera only if it's in the video "
+        "group. Run sudo usermod -aG video $USER in this ssh session, then close it, connect again and restart "
+        "dreamcli setup. You don't need to restart the computer."
+    )
+    assert setup_devices.camera_access_help(False, None) == (
+        "Can't open this camera: only the account logged in at this computer's desktop can open a camera without "
+        "being in the video group. Run sudo usermod -aG video $USER as the account running setup, then log out and "
+        "back in and restart dreamcli setup. You don't need to restart the computer."
+    )
+
+
+@pytest.mark.parametrize(
+    ("env", "mux"),
+    [({"TMUX": "/tmp/tmux-1000/default,4242,0"}, "tmux"), ({"STY": "4242.pts-3.station"}, "screen"), ({}, None)],
+)
+def test_multiplexer_is_the_tmux_or_screen_setup_runs_in(
+    env: dict[str, str], mux: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every shell in a tmux or screen gets the groups its server started with, so the video group added since does
+    not reach setup started in it again: multiplexer() says which one setup runs in."""
+    for key, _ in setup_devices.MULTIPLEXER_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert setup_devices.multiplexer() == mux
+
+
+def test_in_tmux_or_screen_the_camera_help_says_to_start_setup_outside_it() -> None:
+    """The help said a new session was enough, but setup started again in the same tmux or screen still had the old
+    groups and still could not open the camera: there it says to start setup outside it."""
+    assert setup_devices.camera_access_help(True, "tmux") == (
+        "Can't open this camera over ssh: an account connected over ssh can open a camera only if it's in the video "
+        "group. Run sudo usermod -aG video $USER in this ssh session, then close it, connect again and restart "
+        "dreamcli setup outside tmux, which keeps the account's old groups until you quit it. You don't need to "
+        "restart the computer."
+    )
+    assert setup_devices.camera_access_help(False, "screen").endswith(
+        "then log out and back in and restart dreamcli setup outside screen, which keeps the account's old groups "
+        "until you quit it. You don't need to restart the computer."
+    )
+
+
+def test_the_rule_counts_as_installed_only_when_its_file_holds_this_rule(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Setup complete said to restart for the arm names even when the rule's install had never run, and after the
+    restart no link had them. udev_rule_installed() reads the rule file, which every account may: missing, holding a
+    rule for an adapter replaced since, or not readable, it is not installed; other line endings or spaces from a
+    paste still count."""
+    made = setup_devices.can_udev_rule({"left": adapter("AAA111"), "right": adapter("BBB222", "1-3:1.0")})
+    path = tmp_path / "90-dreamlabs-can.rules"
+    monkeypatch.setattr(setup_devices, "UDEV_RULE_PATH", str(path))
+    assert not setup_devices.udev_rule_installed(made["rule"])
+    path.write_text(made["rule"], encoding="utf-8")
+    assert setup_devices.udev_rule_installed(made["rule"])
+    path.write_bytes(("\r\n".join(f"  {line} " for line in made["rule"].splitlines()) + "\r\n\r\n").encode())
+    assert setup_devices.udev_rule_installed(made["rule"])
+    replaced = setup_devices.can_udev_rule({"left": adapter("CCC333"), "right": adapter("BBB222", "1-3:1.0")})
+    assert not setup_devices.udev_rule_installed(replaced["rule"])
+    monkeypatch.setattr(setup_devices, "UDEV_RULE_PATH", str(tmp_path))
+    assert not setup_devices.udev_rule_installed(made["rule"])
+
+
+def test_a_camera_this_account_may_not_open_says_to_join_the_video_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan reads sysfs, so a camera is listed even when this account may not open its node, which then said
+    only that OpenCV could not open it. The preview says why and what to run, by a path or an index, and in a tmux
+    or screen, to start setup outside it."""
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(setup_devices, "over_ssh", lambda: True)
+    monkeypatch.setattr(setup_devices, "multiplexer", lambda: "tmux")
+    for value, node in (
+        ("/dev/v4l/by-id/usb-cam-video-index0", "/dev/v4l/by-id/usb-cam-video-index0"),
+        ("5", "/dev/video5"),
+    ):
+        with monkeypatch.context() as patched:
+            patched.setattr(setup_devices.os.path, "exists", lambda path, node=node: path == node)
+            patched.setattr(setup_devices.os, "access", lambda path, mode: False)
+            with pytest.raises(ValueError) as refused:
+                setup_devices.preview_jpeg("device", value, 64, 48, 30)
+        assert str(refused.value) == setup_devices.camera_access_help(True, "tmux"), value
+    with monkeypatch.context() as patched:  # a node this account may open but OpenCV does not: OpenCV's own words
+        patched.setattr(setup_devices.os.path, "exists", lambda path: True)
+        patched.setattr(setup_devices.os, "access", lambda path, mode: True)
+        with pytest.raises(ValueError, match="cannot be opened by OpenCV"):
+            setup_devices.preview_jpeg("device", "/dev/v4l/by-id/usb-cam-video-index0", 64, 48, 30)
+
+
 def test_an_arm_the_scan_misses_is_typed_and_opened_as_written() -> None:
     """ "Don't see your arm?": any address the robot's driver opens, an IP address or a link the scan cannot see,
     becomes an arm device like a found one, opened as written."""
@@ -379,6 +561,7 @@ def test_an_arm_the_scan_misses_is_typed_and_opened_as_written() -> None:
         "detail": "Typed: your arm's driver opens it as written",
         "state": None,
         "via": None,
+        "up_command": None,
     }
     for bad in ("  ", "can2\ncan3"):
         with pytest.raises(ValueError, match="type your arm's address on one line"):

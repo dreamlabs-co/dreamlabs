@@ -440,7 +440,7 @@ wheels = [
 
 [[package]]
 name = "dreamlabs"
-version = "1.0.52"
+version = "1.0.56"
 source = { editable = "." }
 dependencies = [
     { name = "av" },
@@ -547,7 +547,7 @@ dev = [
 
 [[package]]
 name = "dreamlabs-client"
-version = "1.1.17"
+version = "1.1.20"
 source = { editable = "dream_client" }
 dependencies = [
     { name = "numpy" },

@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from robots import cameras, config, errors
+from robots import cameras, config, errors, setup_devices
 
 ## Our YAM reference frames, shipped with the package: the first head-camera frame of three episodes of an in-house
 ## YAM pick-and-place dataset (episodes 0 to 2), and the wrist
@@ -516,7 +516,8 @@ class CameraBank:
         if frame is None:
             self.release(role)
             reason = f"it stopped: {reader.error}" if reader.error is not None else f"none in {FIRST_FRAME_S:g} s"
-            raise ValueError(f"the {role} camera {row['value']} opened but delivered no frame ({reason})")
+            note = setup_devices.in_use_note(str(row["value"])) if row.get("source", "device") == "device" else ""
+            raise ValueError(f"the {role} camera {row['value']} opened but delivered no frame ({reason}){note}")
         height, width = frame.data.shape[:2]
         warning = cameras.shape_warning(width, height, self._policy_size)
         return {"role": role, "width": width, "height": height, "warning": warning}

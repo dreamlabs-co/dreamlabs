@@ -1080,7 +1080,9 @@ def test_robot_run_runs_the_loop_here_unless_the_station_owns_the_arms(
         (dream.DreamAuthError("DA-1000 UNAUTHORIZED (unknown_key)"), "account: DA-1000 UNAUTHORIZED (unknown_key)"),
         (dream.DreamBadRequest("DA-4000 BAD_REQUEST (unknown_checkpoint)"), "refused: DA-4000 BAD_REQUEST"),
         (errors.CameraError("camera 'top' returned no frame for 2 s"), "stopped: camera 'top' returned no frame"),
-        (dream.DreamProtocolError("cannot reach the Dream service at http://x"), "stopped: cannot reach the Dream"),
+        # A person at the terminal reads the error's plain line first, then what the client knew.
+        (dream.DreamProtocolError("cannot reach the Dream service at http://x"), "stopped: We couldn't reach each"),
+        (dream.DreamProtocolError("cannot reach the Dream service at http://x"), "\ncannot reach the Dream service"),
     ):
         monkeypatch.setattr(run, "main", raising(exc))
         assert cli.robot_run(home, out=report) == 1 and line in report.getvalue()

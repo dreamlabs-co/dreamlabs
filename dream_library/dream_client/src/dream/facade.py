@@ -66,7 +66,7 @@ from dream import trained_inputs as _trained_inputs
 from dream.arm_file import _warn
 from dream.datasets import Dataset, Embodiment, Report
 from dream.debug_view import RoundTrip
-from dream.errors import DreamConfigError, DreamError, DreamProtocolError
+from dream.errors import DreamConfigError, DreamError, DreamProtocolError, message_of
 from dream.models import Model
 
 if TYPE_CHECKING:
@@ -841,7 +841,7 @@ class DreamClient:
             headers = _credentials._authorization(self._api_key)
             url = _recorder.link_url(self._platform_url)
         except DreamConfigError as error:
-            return None, str(error)
+            return None, message_of(error)
         if self._robot_id is None:
             self._robot_id = f"rec_{uuid.uuid4().hex}"
         agent_version = f"dream-client/{dream.__version__}"[: _recorder.HELLO_MAX_FIELD_CHARS]
@@ -865,7 +865,7 @@ class DreamClient:
             except DreamError as error:
                 _warn(
                     f"could not read what {checkpoint} was trained on, so this policy's cameras and prompt are not "
-                    f"compared with it: {error}",
+                    f"compared with it: {message_of(error)}",
                     every_time=True,
                 )
                 return None

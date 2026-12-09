@@ -37,8 +37,9 @@ The safety rules the controller enforces:
 - A run DreamAPI ends by refusing the key as `disabled` (the account is out of credit or over its spending limit, or
   the key was revoked) is followed by the same home move unless the station file sets `home_on_key_refused: false`,
   only once the loop's `__aexit__` has left the arms holding, only when no stop was asked meanwhile, and only when
-  both drivers answer; it ends in `error` with `error_code` #robots.errors.KEY_REFUSED. Every other failure leaves
-  the arms holding.
+  both drivers answer; it ends in `error` with `error_code` #robots.errors.KEY_REFUSED. A run refused `over_cap`
+  (the owner's monthly budget cap) or `no_credits` (the owner's prepaid credits ran out) fails as any other, then
+  the arms go home all the same, keeping that refusal as `last_error`. Every other failure leaves the arms holding.
 
 @see StationController, serve(), main()
 """
@@ -69,6 +70,7 @@ from robots import (
     errors,
     followers,
     home,
+    key_check,
     kinematics,
     rollouts,
     run,
@@ -110,6 +112,13 @@ ARM_WATCH_S = 1.0
 ## its spending limit, or the key was revoked. The refusal after which the station brings the arms home unless the
 ## station file sets `home_on_key_refused: false` (refused_key()).
 KEY_REFUSED_REASON = envelope.UnauthorizedReason.DISABLED.value
+
+## The `DA-1000` reasons that pause every key of the owner for money, so a run they end is followed by a home move
+## (_home_when_paused()), and what each says in the log.
+_PAUSED_FOR: dict[str, str] = {
+    envelope.UnauthorizedReason.OVER_CAP.value: "the owner reached the monthly budget cap",
+    envelope.UnauthorizedReason.NO_CREDITS.value: "the owner's prepaid credits ran out",
+}
 
 _log = logging.getLogger(__name__)
 
@@ -908,8 +917,9 @@ class StationController:
                 self._home_after_key_refused(refused)
             else:
                 self._fail(exc)
-                if errors.error_code(exc) == envelope.UnauthorizedReason.OVER_CAP:
-                    await self._home_over_cap()
+                paused = _PAUSED_FOR.get(errors.error_code(exc))
+                if paused is not None:
+                    await self._home_when_paused(paused)
         else:
             # run() returns only once the run has taken its steps: it is over, and the arms go home as after a Stop.
             self._run_task = None
@@ -955,17 +965,20 @@ class StationController:
             control.run_teardown("close dream client after a failed build", client.close)
             raise
 
-    async def _home_over_cap(self) -> None:
-        """Moves the arms home after DreamAPI refused the run `over_cap` (the owner's monthly budget cap), whether
-        or not anyone is watching: no run can start again until the cap is raised, so the arms are not left holding
-        the pose the run stopped in. The refusal stays in `last_error`, so the page and the log still say why.
+    async def _home_when_paused(self, why: str) -> None:
+        """Moves the arms home after DreamAPI refused the run because the owner's keys are paused for money,
+        `over_cap` (the monthly budget cap) or `no_credits` (the prepaid credits ran out), whether or not anyone is
+        watching: no run can start again until the owner raises the cap or adds credits, so the arms are not left
+        holding the pose the run stopped in. The refusal stays in `last_error`, so the page and the log still say why.
+
+        @param why What paused the keys, for the log: an entry of #_PAUSED_FOR.
         """
         refusal = self.last_error
-        _log.warning("station: run %d stopped at the owner's budget cap; moving the arms home", self.run_number)
+        _log.warning("station: run %d stopped because %s; moving the arms home", self.run_number, why)
         try:
             await self.home()
         except errors.StationError as exc:
-            _log.warning("station: could not home the arms after the budget cap stopped the run: %s", exc)
+            _log.warning("station: could not home the arms after the run stopped because %s: %s", why, exc)
             return
         if self.state == IDLE:
             self.last_error = refusal
@@ -1121,6 +1134,8 @@ async def serve(
         `live` section and the credentials have no key, the platform is `http://` off the box, or websockets is
         not installed, or the config names one arm and the platform does not offer one arm
         (`robots.single_arm.check_offered`).
+    @throws dream.DreamAuthError The platform refused the credentials' key, where it switches the check on
+        (`robots.key_check`); nothing has opened.
     @throws CameraError A camera of the config cannot be opened.
     """
     account = credentials.load()
@@ -1131,6 +1146,8 @@ async def serve(
         )
     # A one-arm file runs only where the platform offers one arm (PLATFORM_SO101_ONE_ARM), before an arm opens.
     single_arm.check_offered(cfg, account.platform_url)
+    # A revoked key ends the start here, before an arm or a camera opens (PLATFORM_STATION_KEY_CHECK).
+    await asyncio.to_thread(key_check.check, account)
 
     event_loop = asyncio.get_running_loop()
     stop = asyncio.Event()
