@@ -338,8 +338,8 @@ class DreamClient:
             robots with parallel grippers are the ones officially supported, and an out-of-distribution body should
             train `10000` steps) or `"task"` (automate a task: the account's data alone by default; fewer than `10000`
             steps will not give the best result). None takes `"embodiment"`, or `"task"` when `steps` is over
-            `10000`.
-        @param steps The training steps, any multiple of `100`: `500` to `10000` for an embodiment, default `500`;
+            `50000`.
+        @param steps The training steps, any multiple of `100`: `500` to `50000` for an embodiment, default `500`;
             `5000` to `50000` for a task, default `10000`. None takes the purpose's default. The price grows with the
             steps, and so does the time.
         @param resume_from The id of one of the account's fine-tuned models (`dream-1-ft:...`) to keep training: the
