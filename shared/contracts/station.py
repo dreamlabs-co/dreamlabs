@@ -29,3 +29,11 @@ SETUP_GRIPPER_MIT: bool = flag_from_env("DREAM_SETUP_GRIPPER_MIT", False)
 ## station, by the wizard process, not by any server. `DREAM_SETUP_SO101_MATCH` sets it (`1`/`true`/`yes`/`on` or
 ## `0`/`false`/`no`/`off`); unset or empty is off, the plain file list as before.
 SETUP_SO101_MATCH: bool = flag_from_env("DREAM_SETUP_SO101_MATCH", False)
+
+## Whether a Maker or Metal arm runs the gravity feed-forward ported from MakerMods' SDKs (`maker-arm-sdk`,
+## `metal-arm-sdk`): a Maker Arm's joints carry the gravity torque of the vendor's fitted URDF (`robots.makers.LINKS`),
+## and on both arms the torque eases in after torque-on and is capped per joint. Read on the station, by the arm's
+## driver when it builds the arm, not by any server. `DREAM_ARM_GRAVITY_V2` sets it (`1`/`true`/`yes`/`on` or
+## `0`/`false`/`no`/`off`); unset or empty is off: a Maker Arm sends no gravity torque and a Metal arm sends its
+## SDK-factored torque from the first frame, as before.
+ARM_GRAVITY_V2: bool = flag_from_env("DREAM_ARM_GRAVITY_V2", False)

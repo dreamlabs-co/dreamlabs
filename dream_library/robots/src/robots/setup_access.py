@@ -5,6 +5,7 @@ import getpass
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import os
 import pathlib
@@ -162,6 +163,30 @@ def listen_addresses() -> list[str]:
     return found
 
 
+## Tailscale's address range, the shared (CGNAT) block 100.64/10: an address in it is the box's tailnet address.
+TAILNET_RANGE = ipaddress.IPv4Network((0x64400000, 10))
+## What each listed address says after it: on the tailnet, the one this ssh session came in on (so the computer
+## running ssh reaches it), or another local network, which only a computer on that same network reaches.
+TAILNET_LABEL = "(tailnet)"
+CONNECTED_LABEL = "(the address your ssh is connected to)"
+LAN_LABEL = "(same network only)"
+
+
+def address_label(address: str, connected: str | None) -> str:
+    """The label printed after one of the box's addresses, so the reader picks one their computer can reach.
+
+    @param address An address of this box.
+    @param connected The address the ssh session came in on, or None when the shell is not over ssh.
+    @return #TAILNET_LABEL, #CONNECTED_LABEL or #LAN_LABEL.
+    """
+    try:
+        if ipaddress.ip_address(address) in TAILNET_RANGE:
+            return TAILNET_LABEL
+    except ValueError:
+        pass
+    return CONNECTED_LABEL if address == connected else LAN_LABEL
+
+
 def tailnet_name() -> str | None:
     """This box's name on the local network, or None when it is not on one.
 
@@ -219,9 +244,13 @@ def reach_lines(
     local = f"http://127.0.0.1:{port}{path}"
     # The network name answers both bare and fully-qualified; the bare one is what people type.
     names = [tailnet.split(".")[0], tailnet] if tailnet else []
-    direct = [f"  http://{name}:{port}{path}  (tailnet)" for name in names]
-    direct += [f"  http://{address}:{port}{path}" for address in addresses]
     fields = (ssh_connection or "").split()
+    connected = fields[2] if len(fields) == 4 else None
+    direct = [f"  http://{name}:{port}{path}  {TAILNET_LABEL}" for name in names]
+    # Tailnet addresses first, then the one ssh came in on, then the rest: the order a laptop is likeliest to reach.
+    order = {TAILNET_LABEL: 0, CONNECTED_LABEL: 1, LAN_LABEL: 2}
+    labelled = sorted(((address_label(a, connected), a) for a in addresses), key=lambda pair: order[pair[0]])
+    direct += [f"  http://{address}:{port}{path}  {label}" for label, address in labelled]
     if len(fields) != 4:
         intro = "Open the setup page in a browser at one of these (the part after ? is private):"
         return [intro, f"  {local}  (on this box)", *direct]

@@ -172,6 +172,10 @@ class FakeDreamAPI:
         self.handler: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]] | None = None
         self.horizon = horizon
         self.sessions: set[str] = set()
+        ## The reason and detail a lost session is answered with (`DA-0001`); a real gateway says `expired` for an
+        ## idle one and, with its flag on, names the idle limit in the detail.
+        self.lost_reason = "unknown"
+        self.lost_detail: str | None = None
         self.log_requests = True
         self.request_count = 0
         self._injected: list[dict[str, Any]] = []
@@ -262,7 +266,10 @@ class FakeDreamAPI:
             else:
                 session_id = str(uuid.uuid4())
                 self.sessions.add(session_id)
-                status = envelope("DA-0001", "new" if sent is None else "unknown")
+                if sent is None:
+                    status = envelope("DA-0001", "new")
+                else:
+                    status = envelope("DA-0001", self.lost_reason, detail=self.lost_detail)
         rows = self.horizon
         actions = {
             "q_r": [0.0] * 7,

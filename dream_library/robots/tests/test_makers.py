@@ -8,6 +8,8 @@ parity with our stations' Makers driver (a JSON snapshot of it, taken with an in
 `test_makers_station.py`.
 """
 
+import dataclasses
+import json
 import logging
 import math
 import pathlib
@@ -21,6 +23,7 @@ import makers_fakes
 import numpy as np
 import pytest
 import setup_fakes
+from shared.contracts import station
 
 from robots import config, errors, followers, home, makers, makers_hold, motor_arm, robstride, types
 
@@ -122,6 +125,230 @@ def test_mit_frames_round_trip_through_the_fake_motor() -> None:
     assert state.torque_nm == pytest.approx(1.5, abs=0.01)
     assert robstride.is_fault_frame(bytes([3]) + (0x10).to_bytes(4, "little") + b"\x00\x00\x00")
     assert not robstride.is_fault_frame(makers_fakes.encode_feedback(3, "O1", 0.0))
+
+
+## The platform sim's Maker Arm: the vendor URDF's masses in the driver's joint frame. Only this repository has it.
+SIM_MAKERS_XML = (
+    pathlib.Path(__file__).resolve().parents[3] / "platform" / "sim" / "models" / "robots" / "makers" / "robot.xml"
+)
+
+
+def _sim_makers_xml() -> pathlib.Path:
+    """#SIM_MAKERS_XML, or the test is skipped where the checkout has no platform sim."""
+    if not SIM_MAKERS_XML.is_file():
+        pytest.skip("the platform sim's Maker Arm is not in this checkout")
+    return SIM_MAKERS_XML
+
+
+def mit_torque(data: bytes, model: str) -> float:
+    """The feed-forward torque, N.m, out of an MIT command frame (its last 12 bits)."""
+    tmax = robstride.MOTOR_LIMITS[model][2]
+    return robstride.uint_to_float(((data[6] & 0xF) << 8) | data[7], -tmax, tmax, 12)
+
+
+@pytest.fixture
+def gravity_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`DREAM_ARM_GRAVITY_V2` on for the arms the test builds: the Maker Arm's joints carry their gravity torque."""
+    monkeypatch.setattr(station, "ARM_GRAVITY_V2", True)
+
+
+def test_with_the_flag_off_no_frame_carries_a_gravity_torque(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`DREAM_ARM_GRAVITY_V2` unset is the arm as before the flag: every MIT frame's feed-forward torque is 0."""
+    monkeypatch.setattr(station, "ARM_GRAVITY_V2", False)
+    rig = fake_rig(pose_deg={**POSE_DEG, 2: -60.0, 3: 70.0})
+    rig.tick(round(2 * motor_arm.GRAVITY_RAMP_S * makers.ARM.tick_hz))
+    for joint in makers.JOINTS:
+        motor = rig.motor(joint.name)
+        frames = [data for can_id, data in rig.bus.frames if can_id == motor.can_id and data[:7] != b"\xff" * 7]
+        step = 2 * robstride.MOTOR_LIMITS[motor.model][2] / 4095
+        assert frames and all(abs(mit_torque(data, motor.model)) <= step for data in frames if len(data) == 8)
+
+
+@pytest.mark.usefixtures("gravity_v2")
+def test_each_joint_frame_carries_the_gravity_torque_of_the_pose_it_read() -> None:
+    """With no gravity torque a joint held the arm up through its kp alone and settled under its target (the
+    shoulder and the elbow 1 to 3 degrees, which the setup wizard's hold check read as a joint that does not follow).
+    The gripper carries none. Past the ease-in (#motor_arm.GRAVITY_RAMP_S), the frame carries all of it."""
+    pose = {**POSE_DEG, 2: -60.0, 3: 70.0}
+    rig = fake_rig(pose_deg=pose)
+    rig.tick(round(1.5 * motor_arm.GRAVITY_RAMP_S * makers.ARM.tick_hz))
+    want = makers.gravity_nm(tuple(rig.chain.read().q_deg[:6]))
+    assert abs(want[1]) > 1.0 and abs(want[2]) > 1.0
+    for joint, torque in zip((*makers.JOINTS, None), (*want, 0.0), strict=True):
+        name = "gripper" if joint is None else joint.name
+        motor = rig.motor(name)
+        frames = [data for can_id, data in rig.bus.frames if can_id == motor.can_id and data[:7] != b"\xff" * 7]
+        step = 2 * robstride.MOTOR_LIMITS[motor.model][2] / 4095
+        assert mit_torque(frames[-1], motor.model) == pytest.approx(torque, abs=step), name
+
+
+def _shoulder_torques(rig: Rig) -> list[float]:
+    """The feed-forward torque of every shoulder-lift MIT frame sent so far, N.m."""
+    motor = rig.motor("shoulder_lift")
+    frames = [data for can_id, data in rig.bus.frames if can_id == motor.can_id and data[:7] != b"\xff" * 7]
+    return [mit_torque(data, motor.model) for data in frames if len(data) == 8]
+
+
+@pytest.mark.usefixtures("gravity_v2")
+def test_the_gravity_torque_eases_in_after_torque_on_and_a_pause_does_not_skip_it() -> None:
+    """Energized, the first frame carries none and the torque climbs to full over #motor_arm.GRAVITY_RAMP_S, never
+    falling; a 5 s stall in the loop moves it on by one #motor_arm.GRAVITY_RAMP_STEP_S, not to full."""
+    rig = fake_rig(pose_deg={**POSE_DEG, 2: -60.0, 3: 70.0})
+    rig.tick(6)
+    early = _shoulder_torques(rig)
+    full = makers.gravity_nm(tuple(rig.chain.read().q_deg[:6]))[1]
+    assert abs(early[0]) < 0.05
+    assert abs(early[-1]) < 0.5 * abs(full)
+    rig.clock.sleep(5.0)
+    rig.tick(1)
+    after_stall = _shoulder_torques(rig)[-1]
+    assert abs(after_stall) < 0.5 * abs(full)
+    rig.tick(round(2 * motor_arm.GRAVITY_RAMP_S * makers.ARM.tick_hz))
+    torques = _shoulder_torques(rig)
+    step = 2 * robstride.MOTOR_LIMITS["O1"][2] / 4095
+    assert all(abs(b) >= abs(a) - step for a, b in zip(torques, torques[1:], strict=False))
+    assert torques[-1] == pytest.approx(full, abs=step)
+    rig.chain.relax()
+    rig.chain.enable()
+    sent = len(_shoulder_torques(rig))
+    rig.tick(2)
+    after = _shoulder_torques(rig)[sent:]
+    assert after and abs(after[-1]) < 0.5 * abs(full), "a second torque-on eases in again"
+
+
+@pytest.mark.usefixtures("gravity_v2")
+def test_the_gravity_torque_is_the_goals_once_a_joint_reply_is_stale() -> None:
+    """While every joint replied within #robstride.GRAVITY_STALE_S the torque is at the pose read; once one has not,
+    it is at the goal, not at a pose that may no longer be the arm's."""
+    rig = fake_rig(pose_deg={**POSE_DEG, 2: -60.0, 3: 70.0})
+    rig.tick(round(2 * motor_arm.GRAVITY_RAMP_S * makers.ARM.tick_hz))
+    goal = [0.0, -120.0, 100.0, 10.0, 0.0, 0.0, -50.0]
+    read = makers.gravity_nm(tuple(rig.chain.read().q_deg[:6]))
+    assert rig.chain._gravity_torques(list(goal)) == pytest.approx(read)
+    elbow = rig.chain.bus.motors["elbow_flex"]
+    assert elbow.state is not None
+    elbow.state = dataclasses.replace(elbow.state, t=rig.clock() - 2 * robstride.GRAVITY_STALE_S)
+    assert rig.chain._gravity_torques(list(goal)) == pytest.approx(makers.gravity_nm(tuple(goal[:6])))
+
+
+@pytest.mark.parametrize(
+    "q_deg",
+    [
+        [0.0, -60.0, 60.0, 0.0, 0.0, 0.0],
+        [20.0, -80.0, 50.0, 30.0, -20.0, 40.0],
+        [-45.0, -30.0, 120.0, -40.0, 60.0, -90.0],
+        [90.0, -150.0, 200.0, 90.0, -80.0, 120.0],
+    ],
+)
+def test_the_gravity_torque_is_mujocos_on_the_sims_maker_arm(q_deg: list[float]) -> None:
+    """The gravity routine against MuJoCo's own (`qfrc_bias` at rest) on the platform sim's Maker Arm, built from the
+    v1 URDF in the driver's joint frame (#makers.SIM_LINKS; its ranges are the driver's soft limits, its wrist yaw
+    flipped): a sign or frame slip shows here. The tolerance is tight enough to catch an unflipped wrist yaw (about
+    0.015 N.m at these poses)."""
+    mujoco = pytest.importorskip("mujoco")
+    model = mujoco.MjModel.from_xml_path(str(_sim_makers_xml()))
+    model.body_gravcomp[:] = 0.0
+    data = mujoco.MjData(model)
+    joints = [model.joint(f"joint{i}") for i in range(1, 7)]
+    for joint, deg in zip(joints, q_deg, strict=True):
+        data.qpos[joint.qposadr[0]] = math.radians(deg)
+    mujoco.mj_forward(model, data)
+    want = [float(data.qfrc_bias[joint.dofadr[0]]) for joint in joints]
+    assert makers.sim_gravity_nm(tuple(q_deg)) == pytest.approx(want, abs=0.002)
+
+
+def test_each_joints_gravity_torque_is_capped_and_a_bad_pose_carries_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model stays under each #makers.GRAVITY_LIMITS_NM everywhere, so the caps only bind on a model gone wrong:
+    a table ten times too heavy is held to them. A reading that is not a number sends 0 rather than a NaN frame."""
+    rng = np.random.default_rng(0)
+    poses = [tuple(rng.uniform(-180.0, 180.0, 6)) for _ in range(500)]
+    for q in poses:
+        assert all(abs(t) < cap for t, cap in zip(makers.gravity_nm(q), makers.GRAVITY_LIMITS_NM, strict=True))
+    heavy = tuple((xyz, rpy, axis, 10 * mass, com) for xyz, rpy, axis, mass, com in makers.LINKS)
+    monkeypatch.setattr(makers, "LINKS", heavy)
+    capped = makers.gravity_nm((0.0, -90.0, 90.0, 0.0, 0.0, 0.0))
+    assert abs(capped[1]) == makers.GRAVITY_LIMITS_NM[1] and abs(capped[2]) == makers.GRAVITY_LIMITS_NM[2]
+    assert makers.gravity_nm((0.0, math.nan, 60.0, 0.0, 0.0, 0.0)) == (0.0,) * 6
+
+
+## What a real Maker Arm held at 16 low poses (2026-11-24), each approached 2 deg from both sides so static friction
+## cancels: MakerMods' measurements, which their fitted URDF (and so #makers.LINKS) was fitted to.
+VENDOR_MEASURED = json.loads((pathlib.Path(__file__).parent / "data" / "makers_gravity_measured.json").read_text())
+
+
+def test_the_gravity_torque_is_what_the_vendors_arm_held_at_low_poses() -> None:
+    """Near rest the shoulder carries under a newton-metre, where the v1 URDF's lever (or any constant factor on it)
+    gets the sign wrong and pushes the arm the wrong way. RMS per joint, N.m: shoulder lift, elbow, wrist flex."""
+    residual = np.array(
+        [
+            np.array(case["tau_nm"][1:4]) - np.array(makers.gravity_nm(tuple(case["q_deg"][:6]))[1:4])
+            for case in VENDOR_MEASURED["cases"]
+        ]
+    )
+    rms = np.sqrt(np.mean(np.square(residual), axis=0))
+    assert rms[0] < 0.2 and rms[1] < 0.25 and rms[2] < 0.2, rms
+
+
+## What each motor of a real Maker Arm reported holding a pose with no feed-forward (the spring `kp` x sag carried
+## the whole load), on one station's two arms on 2026-10-22, by debug_scripts/makers_gravity_check.py: the pose it
+## settled at, degrees, and the torque, N.m, base to wrist roll.
+MEASURED_LOADS_NM = (
+    ((-1.75, -132.02, 109.31, 19.42, 2.49, -11.90), (0.01, 7.73, 4.89, 1.47, -0.08, 0.0)),
+    ((-6.17, -116.50, 84.17, 16.19, -5.11, 0.87), (-0.02, 6.76, 4.40, 1.08, -0.15, 0.0)),
+    ((-0.23, -104.90, 65.07, 22.56, -1.15, -2.98), (-0.02, 6.00, 4.46, 1.41, 0.05, -0.02)),
+)
+
+
+@pytest.mark.parametrize(("q_deg", "load_nm"), MEASURED_LOADS_NM, ids=["right_a", "left", "right_b"])
+def test_the_gravity_torque_is_what_a_real_arm_held(q_deg: tuple[float, ...], load_nm: tuple[float, ...]) -> None:
+    """makers.gravity_nm() against the load real arms reported at three raised poses, within 0.5 N.m (the spread
+    between the two arms and the poses; a sign or frame slip is off by several). These poses are not the ones the
+    vendor fitted to, so this checks the fit holds across the workspace."""
+    assert makers.gravity_nm(q_deg) == pytest.approx(load_nm, abs=0.5)
+
+
+def _sim_hold_sag_deg(pose_deg: tuple[float, ...], *, gravity: bool) -> list[float]:
+    """Holds `pose_deg` for 2 s on the sim's Maker Arm under the motors' MIT law with the driver's gains (MuJoCo's
+    actuators and gravity cancelling off, the jaws held shut), the feed-forward at makers.sim_gravity_nm() (what the
+    sim's links weigh) refreshed at the 60 Hz tick or at 0, and returns each joint's sag, degrees.
+    debug_scripts/makers_gravity_sim.py is the long form."""
+    mujoco = pytest.importorskip("mujoco")
+    model = mujoco.MjModel.from_xml_path(str(_sim_makers_xml()))
+    model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_ACTUATION
+    model.body_gravcomp[:] = 0.0
+    data = mujoco.MjData(model)
+    joints = [model.joint(f"joint{i}") for i in range(1, 7)]
+    jaws = [j for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE]
+    target = np.radians(pose_deg)
+    for joint, q in zip(joints, target, strict=True):
+        data.qpos[joint.qposadr[0]] = q
+    every = round(1.0 / (makers.ARM.tick_hz * model.opt.timestep))
+    feedforward = np.zeros(6)
+    for step in range(round(2.0 / model.opt.timestep)):
+        q = np.array([data.qpos[j.qposadr[0]] for j in joints])
+        if gravity and step % every == 0:
+            feedforward = np.array(makers.sim_gravity_nm(tuple(np.degrees(q))))
+        for i, (joint, spec) in enumerate(zip(joints, makers.JOINTS, strict=True)):
+            tmax = robstride.MOTOR_LIMITS[spec.model][2]
+            torque = spec.kp * (target[i] - q[i]) - spec.kd * data.qvel[joint.dofadr[0]] + feedforward[i]
+            data.qfrc_applied[joint.dofadr[0]] = float(np.clip(torque, -tmax, tmax))
+        for jaw in jaws:
+            dof = model.jnt_dofadr[jaw]
+            data.qfrc_applied[dof] = -500.0 * data.qpos[model.jnt_qposadr[jaw]] - 10.0 * data.qvel[dof]
+        mujoco.mj_step(model, data)
+    return [math.degrees(t - data.qpos[j.qposadr[0]]) for t, j in zip(target, joints, strict=True)]
+
+
+@pytest.mark.parametrize(
+    "pose_deg", [(0.0, -60.0, 60.0, 0.0, 0.0, 0.0), (20.0, -80.0, 50.0, 30.0, -20.0, 40.0)], ids=["out", "reaching"]
+)
+def test_in_mujoco_the_gravity_torque_takes_the_sag_out_of_a_held_pose(pose_deg: tuple[float, ...]) -> None:
+    """On the driver's own gains a held arm sags 1 to 2.5 degrees with no feed-forward, and settles on
+    its target with the sim's own gravity torque (the v1 masses; a real arm's are makers.LINKS)."""
+    without = _sim_hold_sag_deg(pose_deg, gravity=False)
+    with_gravity = _sim_hold_sag_deg(pose_deg, gravity=True)
+    assert max(abs(s) for s in without) > 1.0, without
+    assert max(abs(s) for s in with_gravity) < 0.1, with_gravity
 
 
 def test_open_names_a_motor_that_does_not_answer_and_closes_the_adapter() -> None:

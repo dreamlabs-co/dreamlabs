@@ -101,7 +101,127 @@ FIRST_POSE_TIMEOUT_S = 10.0
 ## How long stopping the thread waits for it, seconds.
 _JOIN_TIMEOUT_S = 2.0
 
+## Standard gravity for gravity_nm(), m/s^2.
+GRAVITY_M_S2 = 9.81
+## After torque-on a #GravityEaseIn takes the gravity torque from zero to full over this long, seconds, so a model
+## that is off cannot kick the arm the moment it is energized (MakerMods' SDKs do the same).
+GRAVITY_RAMP_S = 0.5
+## The most one frame advances that ease-in, seconds: a pause in the loop does not skip it.
+GRAVITY_RAMP_STEP_S = 0.05
+
+## One revolute joint of a robot's gravity table (gravity_nm()), base to wrist, from its URDF: its origin in the link
+## before it (xyz m, rpy rad), its axis, and the link it turns, with everything that link carries but the next
+## joint's links: mass kg, centre of mass m in that link's frame.
+GravityLink = tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+    float,
+    tuple[float, float, float],
+]
+
 _log = logging.getLogger(__name__)
+
+
+def _rotation(axis: npt.NDArray[np.float64], angle: float) -> npt.NDArray[np.float64]:
+    """The rotation by `angle` rad about the unit `axis` (Rodrigues).
+
+    @param axis The unit axis, 3 numbers.
+    @param angle The angle, radians.
+    @return The 3x3 rotation matrix.
+    """
+    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    rotation: npt.NDArray[np.float64] = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * k @ k
+    return rotation
+
+
+def _rpy(roll: float, pitch: float, yaw: float) -> npt.NDArray[np.float64]:
+    """A URDF origin's rotation: yaw about z, then pitch about y, then roll about x, fixed axes.
+
+    @param roll About x, radians.
+    @param pitch About y, radians.
+    @param yaw About z, radians.
+    @return The 3x3 rotation matrix.
+    """
+    x, y, z = np.eye(3)
+    rotation: npt.NDArray[np.float64] = _rotation(z, yaw) @ _rotation(y, pitch) @ _rotation(x, roll)
+    return rotation
+
+
+def gravity_nm(
+    links: tuple[GravityLink, ...],
+    q_deg: tuple[float, ...],
+    *,
+    base_rpy: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[float, ...]:
+    """The torque each joint holds the arm against gravity with.
+
+    Per joint: its axis dotted with the moment of the weights of every link it carries. A motor's MIT frame carries it
+    as its feed-forward torque, so the joint holds its target instead of settling under it by the torque over its `kp`.
+
+    @param links The robot's gravity table, base to wrist (#GravityLink).
+    @param q_deg The arm's joints, degrees, base to wrist; extra entries (a gripper) are ignored.
+    @param base_rpy The base frame's rotation into one whose z is up, as a URDF origin (a CAD model drawn Y-up).
+    @return Per joint, base to wrist, its gravity torque, N.m.
+    """
+    rotation, origin = _rpy(*base_rpy), np.zeros(3)
+    axes, pivots, weights = [], [], []
+    for (xyz, rpy, axis, mass, com), angle in zip(links, q_deg[: len(links)], strict=True):
+        origin = origin + rotation @ np.asarray(xyz)
+        rotation = rotation @ _rpy(*rpy)
+        axes.append(rotation @ np.asarray(axis))
+        pivots.append(origin)
+        rotation = rotation @ _rotation(np.asarray(axis), math.radians(angle))
+        weights.append((origin + rotation @ np.asarray(com), mass * GRAVITY_M_S2 * np.array([0.0, 0.0, 1.0])))
+    return tuple(
+        float(sum(axes[i] @ np.cross(com - pivots[i], weight) for com, weight in weights[i:]))
+        for i in range(len(links))
+    )
+
+
+def capped_gravity_nm(torques: tuple[float, ...], limits_nm: tuple[float, ...]) -> tuple[float, ...]:
+    """Each joint's gravity torque held to its cap, and none for a torque that is not a number.
+
+    @param torques Per joint, base to wrist, its gravity torque, N.m (#gravity_nm).
+    @param limits_nm Per joint, the most it may carry, N.m.
+    @return Per joint, the torque to send, N.m.
+    """
+    return tuple(
+        max(-cap, min(cap, t)) if math.isfinite(t) else 0.0 for t, cap in zip(torques, limits_nm, strict=True)
+    )
+
+
+class GravityEaseIn:
+    """The fraction of the gravity torque a frame carries: 0 at torque-on, rising to 1 over #GRAVITY_RAMP_S.
+
+    reset() at every torque-on; step() once per frame, with the clock, before scaling that frame's torques.
+
+    Attributes:
+    - level: The fraction the last step() returned, 0 to 1.
+    """
+
+    def __init__(self) -> None:
+        """Starts at zero, as at torque-on."""
+        self.level = 0.0
+        self._t: float | None = None
+
+    def reset(self) -> None:
+        """Starts the ease-in again from zero (torque-on)."""
+        self.level, self._t = 0.0, None
+
+    def step(self, now: float) -> float:
+        """Advances the ease-in by the time since the last frame, at most #GRAVITY_RAMP_STEP_S.
+
+        The first frame after reset() carries none.
+
+        @param now The clock, seconds.
+        @return The fraction of the gravity torque this frame carries.
+        """
+        if self._t is not None:
+            elapsed = min(GRAVITY_RAMP_STEP_S, max(0.0, now - self._t))
+            self.level = min(1.0, self.level + elapsed / GRAVITY_RAMP_S)
+        self._t = now
+        return self.level
 
 
 @dataclasses.dataclass(frozen=True)

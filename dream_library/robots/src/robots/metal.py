@@ -29,8 +29,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-import numpy as np
-import numpy.typing as npt
+from shared.contracts import station
 
 from robots import config, damiao, errors, metal_gripper, motor_arm
 
@@ -61,58 +60,40 @@ LINKS = (
 )
 ## The SDK's factor on each joint's gravity torque (KdlSolver::FeedforwardTorqueCompensation).
 GRAVITY_FACTORS = (1.2, 1.15, 1.1, 1.15, 1.0, 1.0)
-GRAVITY_M_S2 = 9.81
+## Per joint, base to wrist, the most gravity torque a frame carries with `DREAM_ARM_GRAVITY_V2` on, N.m (the SDK's
+## `gravity_limit_nm`, `metal-arm-sdk` `36c0bb4`): above the model's largest inside the soft limits, below each motor's
+## range, so a bad pose reading cannot ask for more.
+GRAVITY_LIMITS_NM = (1.0, 25.0, 10.0, 3.0, 1.0, 0.5)
+GRAVITY_M_S2 = motor_arm.GRAVITY_M_S2
 ## The Metal grip, the loop's gripper unit and the one dream's Metal fine-tunes read and answer in, is the stroke in
 ## mm divided by this.
 GRIP_SCALE_MM = 100.0
 
 
-def _rotation(axis: npt.NDArray[np.float64], angle: float) -> npt.NDArray[np.float64]:
-    """The rotation by `angle` rad about the unit `axis` (Rodrigues).
-
-    @param axis The unit axis, 3 numbers.
-    @param angle The angle, radians.
-    @return The 3x3 rotation matrix.
-    """
-    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
-    rotation: npt.NDArray[np.float64] = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * k @ k
-    return rotation
-
-
-def _rpy(roll: float, pitch: float, yaw: float) -> npt.NDArray[np.float64]:
-    """A URDF origin's rotation: yaw about z, then pitch about y, then roll about x, fixed axes.
-
-    @param roll About x, radians.
-    @param pitch About y, radians.
-    @param yaw About z, radians.
-    @return The 3x3 rotation matrix.
-    """
-    x, y, z = np.eye(3)
-    rotation: npt.NDArray[np.float64] = _rotation(z, yaw) @ _rotation(y, pitch) @ _rotation(x, roll)
-    return rotation
-
-
 def gravity_nm(q_deg: tuple[float, ...]) -> tuple[float, ...]:
     """The torque each joint holds the arm against gravity with, times the SDK's #GRAVITY_FACTORS.
 
-    Per joint: its axis dotted with the moment of the weights of every link it carries.
+    #robots.motor_arm.gravity_nm() on #LINKS.
 
     @param q_deg The arm's joints, degrees, base to wrist.
     @return Per joint, base to wrist, its gravity torque, N.m.
     """
-    rotation, origin = np.eye(3), np.zeros(3)
-    axes, pivots, weights = [], [], []
-    for (xyz, rpy, axis, mass, com), angle in zip(LINKS, q_deg, strict=True):
-        origin = origin + rotation @ np.asarray(xyz)
-        rotation = rotation @ _rpy(*rpy)
-        axes.append(rotation @ np.asarray(axis))
-        pivots.append(origin)
-        rotation = rotation @ _rotation(np.asarray(axis), math.radians(angle))
-        weights.append((origin + rotation @ np.asarray(com), mass * GRAVITY_M_S2 * np.array([0.0, 0.0, 1.0])))
     return tuple(
-        factor * float(sum(axes[i] @ np.cross(com - pivots[i], weight) for com, weight in weights[i:]))
-        for i, factor in enumerate(GRAVITY_FACTORS)
+        factor * torque for factor, torque in zip(GRAVITY_FACTORS, motor_arm.gravity_nm(LINKS, q_deg), strict=True)
     )
+
+
+def capped_gravity_nm(q_deg: tuple[float, ...]) -> tuple[float, ...]:
+    """#gravity_nm() with each joint held to its #GRAVITY_LIMITS_NM, and none for a pose that is not a number.
+
+    What a Metal arm's frames carry with `DREAM_ARM_GRAVITY_V2` on.
+
+    @param q_deg The arm's joints, degrees, base to wrist.
+    @return Per joint, base to wrist, its gravity torque, N.m.
+    """
+    if not all(math.isfinite(q) for q in q_deg[: len(LINKS)]):
+        return (0.0,) * len(LINKS)
+    return motor_arm.capped_gravity_nm(gravity_nm(q_deg), GRAVITY_LIMITS_NM)
 
 
 def _chain(
@@ -138,8 +119,16 @@ def _chain(
             bus, gains=(gripper.kp, gripper.kd), hold_torque_nm=hold_torque_nm, clock=clock
         )
 
+    guarded = station.ARM_GRAVITY_V2
     return damiao.DamiaoChain(
-        side, cfg.can_channel, JOINTS, build_gripper, gravity=gravity_nm, opener=opener, clock=clock
+        side,
+        cfg.can_channel,
+        JOINTS,
+        build_gripper,
+        gravity=capped_gravity_nm if guarded else gravity_nm,
+        gravity_ease_in=guarded,
+        opener=opener,
+        clock=clock,
     )
 
 

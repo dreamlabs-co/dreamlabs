@@ -1,6 +1,6 @@
 [project]
 name = "dreamlabs"
-version = "1.0.56"
+version = "1.0.60"
 description = "The dream library: the robots package with its dreamcli station command, and the DreamAPI policy client (import dream, from dreamlabs-client), as one pip install."
 readme = "README.md"
 license = "Apache-2.0"
@@ -55,7 +55,7 @@ dependencies = [
     # station quotes an error with now that an error's text starts with a plain line, and the message for a key
     # refused `no_credits`; 1.1.14: the one-arm request a one-arm SO-101 station sends); the same major as the gateway
     # accepts.
-    "dreamlabs-client[datasets,live]>=1.1.20,<2",
+    "dreamlabs-client[datasets,live]>=1.1.22,<2",
     "einops>=0.7 ; python_version >= '3.11'",
     "jax==0.7.1 ; python_version >= '3.11'",
     "jax-dataclasses==1.6.3 ; python_version >= '3.11'",

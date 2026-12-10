@@ -97,6 +97,9 @@ _RETRY_GAP_S = 0.01
 _ENABLE_REPLY_TIMEOUT_S = 0.01
 ## Seconds a frame may wait in the adapter's send queue.
 _SEND_TIMEOUT_S = 0.1
+## The gravity torque is the pose the motors last reported only while every joint replied within this, seconds; past
+## it, the goal's.
+GRAVITY_STALE_S = 0.15
 ## The classic CAN bit rate every Makers Arm bus runs at.
 BITRATE = 1_000_000
 ## A channel that starts with this is a serial device (slcan); anything else is a SocketCAN link name.
@@ -142,13 +145,14 @@ def uint_to_float(x: int, x_min: float, x_max: float, bits: int) -> float:
     return x / ((1 << bits) - 1) * (x_max - x_min) + x_min
 
 
-def encode_mit(model: str, kp: float, kd: float, position_deg: float) -> bytes:
-    """The 8-byte MIT command payload for one motor: a position target at zero velocity and zero feed-forward torque.
+def encode_mit(model: str, kp: float, kd: float, position_deg: float, torque_nm: float = 0.0) -> bytes:
+    """The 8-byte MIT command payload for one motor: a position target at zero velocity, with a feed-forward torque.
 
     @param model The motor model, a key of #MOTOR_LIMITS.
     @param kp Position gain, N.m per rad.
     @param kd Velocity gain, N.m s per rad.
     @param position_deg The target, degrees.
+    @param torque_nm The feed-forward torque, N.m (the joint's gravity torque); clamped to the model's range.
     @return The payload.
     """
     pmax, vmax, tmax = MOTOR_LIMITS[model]
@@ -156,7 +160,7 @@ def encode_mit(model: str, kp: float, kd: float, position_deg: float) -> bytes:
     dq = float_to_uint(0.0, -vmax, vmax, 12)
     kp_u = float_to_uint(kp, *KP_RANGE, 12)
     kd_u = float_to_uint(kd, *KD_RANGE, 12)
-    tau = float_to_uint(0.0, -tmax, tmax, 12)
+    tau = float_to_uint(torque_nm, -tmax, tmax, 12)
     return bytes(
         [
             (q >> 8) & 0xFF,
@@ -590,7 +594,9 @@ class RobstrideBus:
                 _log.debug("%s: %s missed a reply, keeping %.2f deg", self.channel, name, state.position_deg)
                 return state.position_deg
 
-    def command_position(self, name: str, position_deg: float, *, kp: float | None, kd: float | None) -> None:
+    def command_position(
+        self, name: str, position_deg: float, *, kp: float | None, kd: float | None, torque_nm: float = 0.0
+    ) -> None:
         """Sends one MIT position frame and folds the reply, the motor's new state, into its cache.
 
         A missed reply is counted in `drops` and costs nothing else: the cache keeps the last state.
@@ -599,13 +605,20 @@ class RobstrideBus:
         @param position_deg The target, degrees, in the motor's own frame.
         @param kp The position gain for this frame only, or None for the motor's own.
         @param kd The velocity gain for this frame only, or None for the motor's own.
+        @param torque_nm The feed-forward torque, N.m.
         @throws MotorFault The reply is a fault frame.
         """
         with self._lock:
             motor = self.motors[name]
             self._send(
                 motor.can_id,
-                encode_mit(motor.model, motor.kp if kp is None else kp, motor.kd if kd is None else kd, position_deg),
+                encode_mit(
+                    motor.model,
+                    motor.kp if kp is None else kp,
+                    motor.kd if kd is None else kd,
+                    position_deg,
+                    torque_nm,
+                ),
             )
             data = self._recv_from(motor.can_id, COMMAND_REPLY_TIMEOUT_S)
             if data is None:
@@ -734,6 +747,7 @@ class RobstrideChain:
         joints: tuple[motor_arm.Joint, ...],
         hold_torque_nm: float | None,
         *,
+        gravity: Callable[[tuple[float, ...]], tuple[float, ...]] | None = None,
         opener: Callable[[str], Any],
         clock: Callable[[], float],
         sleep: Callable[[float], Any],
@@ -744,6 +758,8 @@ class RobstrideChain:
         @param channel The arm's CAN adapter (open_can_bus()).
         @param joints The arm's motors, base to gripper, the gripper last.
         @param hold_torque_nm The gripper's holding torque, N.m, or None for plain position control at full gain.
+        @param gravity The joints' gravity torques, N.m, from their angles, degrees, base to wrist: each joint's MIT
+            frame carries its own at the pose the arm last read. None sends none (the source's driver).
         @param opener Opens the adapter.
         @param clock Monotonic clock, seconds.
         @param sleep Sleeps that many seconds.
@@ -754,6 +770,8 @@ class RobstrideChain:
         motors = [Motor(name=j.name, can_id=j.motor_id, model=j.model, kp=j.kp, kd=j.kd) for j in joints]
         self.bus = RobstrideBus(channel, motors, opener=opener, clock=clock, sleep=sleep)
         self._gripper = joints[-1]
+        self._gravity = gravity
+        self._ease_in = motor_arm.GravityEaseIn()
         self._clock = clock
         self._turn_offset: dict[str, float] = dict.fromkeys(self.names, 0.0)
         self.stale_zero: dict[str, float] = {}
@@ -793,6 +811,7 @@ class RobstrideChain:
             raise StaleZero(self._stale_zero_message())
         self.bus.enable_torque()
         self.enabled = True
+        self._ease_in.reset()
 
     def close(self, *, disable_torque: bool) -> None:
         """Closes the adapter, dropping torque first when asked.
@@ -907,15 +926,34 @@ class RobstrideChain:
             raise StaleZero(self._stale_zero_message())
         if not self.enabled:
             raise errors.ArmError(f"arm '{self.name}': command before enable")
+        # The joints' only: the gripper, last, carries none (zip stops at the shorter).
+        torques = dict(zip(self.names, self._gravity_torques(goal_deg), strict=False))
         for joint, position in zip(self.names, goal_deg, strict=True):
             low, high = self.limits_deg[joint]
             kp, kd = gains if gains is not None and joint == self._gripper.name else (None, None)
             self.bus.command_position(
-                joint, max(low, min(high, float(position))) - self._turn_offset[joint], kp=kp, kd=kd
+                joint,
+                max(low, min(high, float(position))) - self._turn_offset[joint],
+                kp=kp,
+                kd=kd,
+                torque_nm=torques.get(joint, 0.0),
             )
         self._last = self._read()
         self._watch_replies()
         return self._last
+
+    def _gravity_torques(self, goal_deg: list[float]) -> tuple[float, ...]:
+        """This frame's gravity torques, one step further into the ease-in (#robots.motor_arm.GravityEaseIn): at the
+        pose the last replies carried while every joint replied within #GRAVITY_STALE_S (no extra bus traffic), else
+        at the goal (the first tick, or a joint gone quiet). Empty with no gravity function."""
+        if self._gravity is None:
+            return ()
+        now = self._clock()
+        level = self._ease_in.step(now)
+        states = [self.bus.motors[name].state for name in self.names[:-1]]
+        fresh = self._last is not None and all(s is not None and now - s.t <= GRAVITY_STALE_S for s in states)
+        pose = self._last.q_deg if fresh and self._last is not None else tuple(float(q) for q in goal_deg)
+        return tuple(level * torque for torque in self._gravity(pose))
 
     def _gripper_frame(self, goal_deg: list[float]) -> tuple[float, float] | None:
         """Passes the gripper goal through the hold, which may pull it back to the object and scale the gripper's

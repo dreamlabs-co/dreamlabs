@@ -123,8 +123,11 @@ def snapshot() -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def ours(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list[list[float]], motor_arm.MotorArm]:
-    """This package's run of the same scenario."""
-    return replay(snapshot)
+    """This package's run of the same scenario, with the gravity torque off: the source sends none (the one place the
+    Makers table departs from it, #robots.makers, decided 2026-10-17)."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(makers, "gravity_nm", lambda q_deg: (0.0,) * 6)
+        return replay(snapshot)
 
 
 def test_the_snapshot_is_of_the_pinned_robots_commit(snapshot: dict[str, Any]) -> None:

@@ -80,6 +80,9 @@ def test_a_browser_opening_an_address_it_may_not_have_gets_a_page_in_words(guard
         page = reply.read().decode("utf-8")
         assert reply.status == status and reply.getheader("Content-Type", "").startswith("text/html")
         assert "<h1>Dream setup</h1>" in page and "`dreamcli setup` printed" in page and "{" not in page
+        if status == 403:
+            # A port an editor forwarded (localhost:<port>) reaches the page without the token: say to add it.
+            assert "?token=" in page and "forwarded port" in page and "new each time" in page
     assert send(guarded, "GET", "/api/state", browser).getheader("Content-Type") == "application/json"
 
 
@@ -225,12 +228,45 @@ def test_over_ssh_the_tailnet_name_comes_first_and_the_tunnel_is_the_fallback() 
     assert lines[1:4] == [
         f"  http://station-a:8092/?token={TOKEN}  (tailnet)",
         f"  http://station-a.tail1234.ts.net:8092/?token={TOKEN}  (tailnet)",
-        f"  http://192.168.1.21:8092/?token={TOKEN}",
+        f"  http://192.168.1.21:8092/?token={TOKEN}  {setup_access.CONNECTED_LABEL}",
     ]
     assert lines[4].startswith("If none of them opens")
     assert lines[5] == "  ssh -N -L 8092:127.0.0.1:8092 pi@192.168.1.21"
     assert lines[6].endswith(f"http://127.0.0.1:8092/?token={TOKEN}")
     assert not any("(on this box)" in line for line in lines), "the operator is on their own computer"
+
+
+def test_each_address_says_who_can_reach_it_tailnet_first_and_the_building_network_last() -> None:
+    """A station in another building: ssh came in on its new network, it also has an old network's
+    address and its tailnet address. The tailnet ones come first and say so, the one ssh came in on says the reader's
+    computer reaches it, and the other network says only a computer on it does, so nobody opens one their laptop
+    cannot reach (ERR_ADDRESS_UNREACHABLE)."""
+    lines = setup_access.reach_lines(
+        8092,
+        TOKEN,
+        ssh_connection="10.0.0.5 51234 198.51.100.7 22",
+        addresses=["198.51.100.7", "192.168.1.21", "100.64.0.9"],
+        tailnet="station-b.tail1234.ts.net",
+        user="dreaming-robot",
+    )
+    assert lines[1:6] == [
+        f"  http://station-b:8092/?token={TOKEN}  (tailnet)",
+        f"  http://station-b.tail1234.ts.net:8092/?token={TOKEN}  (tailnet)",
+        f"  http://100.64.0.9:8092/?token={TOKEN}  (tailnet)",
+        f"  http://198.51.100.7:8092/?token={TOKEN}  (the address your ssh is connected to)",
+        f"  http://192.168.1.21:8092/?token={TOKEN}  (same network only)",
+    ]
+    assert lines[7] == "  ssh -N -L 8092:127.0.0.1:8092 dreaming-robot@198.51.100.7", "the tunnel rides the ssh"
+
+
+def test_address_labels_read_the_tailnet_range_and_never_fail_on_a_name() -> None:
+    first, last = str(setup_access.TAILNET_RANGE[1]), str(setup_access.TAILNET_RANGE[-2])
+    after = str(setup_access.TAILNET_RANGE.broadcast_address + 2)  # just past the range
+    assert setup_access.address_label(first, None) == setup_access.TAILNET_LABEL
+    assert setup_access.address_label(last, last) == setup_access.TAILNET_LABEL, "tailnet wins over connected"
+    assert setup_access.address_label(after, None) == setup_access.LAN_LABEL
+    assert setup_access.address_label("10.0.0.5", "10.0.0.5") == setup_access.CONNECTED_LABEL
+    assert setup_access.address_label("station-b", None) == setup_access.LAN_LABEL
 
 
 def test_over_ssh_with_no_address_to_open_the_tunnel_is_the_only_way() -> None:

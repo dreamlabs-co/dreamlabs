@@ -657,6 +657,7 @@ class DamiaoChain:
         gripper: "Callable[[DamiaoBus], metal_gripper.MetalGripper]",
         *,
         gravity: Callable[[tuple[float, ...]], tuple[float, ...]],
+        gravity_ease_in: bool = False,
         opener: Callable[[str], Any],
         clock: Callable[[], float],
     ) -> None:
@@ -668,6 +669,8 @@ class DamiaoChain:
         @param gripper Builds the gripper on the arm's bus.
         @param gravity The joints' gravity torques, N.m, from their angles, degrees, base to wrist: each joint's MIT
             torque.
+        @param gravity_ease_in Ease the gravity torque in from zero after each enable()
+            (#robots.motor_arm.GravityEaseIn), as MakerMods' SDK does; False sends all of it from the first frame.
         @param opener Opens the adapter.
         @param clock Monotonic clock, seconds.
         """
@@ -676,6 +679,7 @@ class DamiaoChain:
         self.limits_deg = {joint.name: joint.limits_deg for joint in joints}
         self._gains = {joint.name: (joint.kp, joint.kd) for joint in joints}
         self._gravity = gravity
+        self._ease_in = motor_arm.GravityEaseIn() if gravity_ease_in else None
         self._joints = self.names[:-1]
         self._gripper = self.names[-1]
         self.bus = DamiaoBus(
@@ -773,6 +777,8 @@ class DamiaoChain:
             self.bus.command(joint, CMD_ENABLE)
         self.gripper.enable()
         self.enabled = True
+        if self._ease_in is not None:
+            self._ease_in.reset()
         self.rearm()
 
     def rearm(self) -> None:
@@ -869,7 +875,9 @@ class DamiaoChain:
             self._sync(goal, self.bus.refresh_all(list(self.names)))
         velocities = self._feedforward(goal)
         assert self._reading is not None, "a tick reads before it commands"
-        torques = dict(zip(self._joints, self._gravity(self._reading.q_deg[: len(self._joints)]), strict=True))
+        level = 1.0 if self._ease_in is None else self._ease_in.step(self._clock())
+        gravity = self._gravity(self._reading.q_deg[: len(self._joints)])
+        torques = dict(zip(self._joints, (level * torque for torque in gravity), strict=True))
         if self._gripper_checked(age=True):
             try:
                 self.gripper.write(goal[self._gripper], velocities[self._gripper], 0.0)

@@ -20,6 +20,12 @@ exactly on the plan, in end-effector space when the caller gives the arm's kinem
 Rows before the clock row continue the previous plan, so a loop that installs a row or two early still meets the
 motion it is on. The first chunk of an episode, and an arm off its plan, are filtered only: there is no commanded
 motion to continue. See #SeamSmoother.
+
+An end-effector fine-tune answers no joint chunks: its hands' positions and 6D rotations and its torso come back
+under `per_key` (`action.right_eef_xyz`, `action.right_eef_rot6`, the same for the left hand, and `action.torso`).
+Those get the same filter and
+join, anchored on the row nearest the measured hand position (or torso pose) in the observation; a hand's rotation
+is joined at the row its position is, then made a rotation again. Grips are left as the model answered them.
 """
 
 from collections.abc import Callable, Mapping
@@ -34,6 +40,19 @@ from dream.errors import DreamActionError
 ## Each chunk key with the observation key holding the measured pose of the arm it drives, per the wire's naming
 ## (README, "Observation and action keys"). A chunk's leading columns are those joints; the rest is the gripper.
 ARM_POSE_KEYS = {"q_r_chunk": "state.arm_r.joint_pos", "q_l_chunk": "state.arm_l.joint_pos"}
+
+## The reply's entry holding each action part of an embodiment config as rows (the wire's naming).
+PER_KEY = "per_key"
+
+## Per side, the `per_key` chunks of the hand's position (metres) and 6D rotation, and the observation key of the
+## measured position that anchors both.
+EEF_SIDES = {
+    "right": ("action.right_eef_xyz", "action.right_eef_rot6", "state.right_eef_xyz"),
+    "left": ("action.left_eef_xyz", "action.left_eef_rot6", "state.left_eef_xyz"),
+}
+
+## Each other `per_key` chunk joined like an arm's joints, with the observation key of its measured pose.
+PART_POSE_KEYS = {"action.torso": "state.torso"}
 
 ## Deprecated: the joints of a six-joint arm's chunk, for code written when every arm had six; an arm's own count is
 ## its measured pose's (SeamSmoother.arm_joints()).
@@ -56,6 +75,14 @@ FILTER_CONTEXT_ROWS = 5
 ## hand on the arm) no join.
 MAX_OFFSET_RAD = 0.5
 
+## Largest distance, metres, between a hand's measured position and the nearest row of its previous position chunk
+## for the hand to count as on that plan; beyond it no join. A few times the 2-3 cm two consecutive chunks of a
+## fine-tune disagree by, and the centimetres a real arm trails its command.
+MAX_OFFSET_M = 0.1
+
+## Shorter than this, a 6D rotation's vector says no direction (#orthonormal_rot6).
+_TINY = 1e-6
+
 
 class SeamSmoother:
     """Joins each chunk onto the motion the arm is on; keeps the previous chunk per arm."""
@@ -66,6 +93,7 @@ class SeamSmoother:
         kinematics: Mapping[str, seam_join.Kinematics] | None = None,
         pose_keys: Mapping[str, str] = ARM_POSE_KEYS,
         fence: Callable[[str, npt.NDArray[np.float64]], npt.NDArray[np.float64]] | None = None,
+        parts: bool = True,
     ) -> None:
         """No chunk is known yet, so the first chunk is filtered only.
 
@@ -77,11 +105,14 @@ class SeamSmoother:
         @param fence Takes a chunk key and that arm's joined chunk and gives the rows the arm may run (the reach
             area's hold, `dream.client_ik.ClientIK.fence`), or None. It runs on the joined rows, before they are kept
             as the previous chunk, since the join carries the old motion on into the new chunk.
+        @param parts Join the end-effector and torso chunks of the reply's `per_key` too (#EEF_SIDES,
+            #PART_POSE_KEYS); off where the client builds the joint chunks from them itself (`dream.client_ik`).
         """
         self._action_hz = action_hz
         self._kinematics = dict(kinematics or {})
         self._pose_keys = dict(pose_keys)
         self._fence = fence
+        self._parts = parts
         # The chunk last handed to the caller, per chunk key: the plan the arm follows until the next one lands.
         self._previous: dict[str, npt.NDArray[np.float64]] = {}
 
@@ -110,13 +141,18 @@ class SeamSmoother:
         @param sent_s When the request was sent, seconds on a monotonic clock; unused, kept for the caller's call.
         @param rtt_s The request's round trip, seconds: with the row rate, the rows the loop executed meanwhile.
         @param commanded Per chunk key, the joints the loop last commanded that arm before the observation, or None;
-            an arm with an entry is anchored on them (#anchor_row).
-        @return A shallow copy of `action` with `q_r_chunk` and `q_l_chunk` rewritten as lists of rows; every other
-            key is the model's value, untouched.
+            an arm with an entry is anchored on them (#anchor_row). Likewise per `per_key` part
+            (`action.<side>_eef_xyz`, `action.torso`), the position or torso pose last commanded.
+        @return A shallow copy of `action` with `q_r_chunk` and `q_l_chunk` rewritten as lists of rows and, when
+            the reply carries `per_key`, a shallow copy of it with the hands' and the torso's chunks rewritten
+            (#_smooth_parts); every other key and entry is the model's value, untouched.
         @throws DreamActionError A chunk is not rows of numbers (ragged, or holding strings); the message names it.
         """
         del sent_s
         result = dict(action)
+        per_key = action.get(PER_KEY)
+        if self._parts and isinstance(per_key, dict):
+            result[PER_KEY] = self._smooth_parts(observation, per_key, rtt_s, commanded or {})
         for key, pose_key in self._pose_keys.items():
             if key not in action:
                 continue
@@ -147,6 +183,25 @@ class SeamSmoother:
             value = observation.get(pose_key) if isinstance(observation, Mapping) else None
             pose = _pose(value)
             out[key] = pose.shape[0] if pose is not None and np.asarray(value).ndim == 1 else None
+        return out
+
+    def part_widths(self, observation: Mapping[str, Any]) -> dict[str, int]:
+        """Per `per_key` part this smoother joins, how many numbers a `commanded` entry for it holds.
+
+        @param observation The observation a chunk will answer.
+        @return `action.<side>_eef_xyz` to 3, and `action.torso` to the width of `state.torso`, for each the
+            observation measures; empty with `parts` off.
+        """
+        if not self._parts or not isinstance(observation, Mapping):
+            return {}
+        out: dict[str, int] = {}
+        for xyz_key, _, pose_key in EEF_SIDES.values():
+            if _pose(observation.get(pose_key)) is not None:
+                out[xyz_key] = 3
+        for key, pose_key in PART_POSE_KEYS.items():
+            pose = _pose(observation.get(pose_key))
+            if pose is not None:
+                out[key] = pose.shape[0]
         return out
 
     def takeover(
@@ -235,26 +290,151 @@ class SeamSmoother:
             # No plan the arm is on, so no commanded motion to continue: the loop's own start ramp, from the measured
             # pose, is what joins the first chunk of a run, and an arm off its plan is not where any row put it.
             return filter_from(chunk, 0)
-        clock, old_rows, times = old_motion(previous[:, :joint_count], anchor, rtt_s * self._action_hz)
-        plan = filter_from(chunk, clock)
-        count = min(seam_join.RAMP_ROWS, chunk.shape[0] - 1 - clock)
-        if count < 1:
-            return plan
-        window = plan[clock : clock + count + 1, :joint_count]
-        now, velocity = seam_join.fit_motion(old_rows, times)
-        joints = seam_join.velocity_blend(now, velocity, window)
-        kinematics = self._kinematics.get(key)
-        if kinematics is not None:
-            eef = seam_join.eef_window(old_rows, times, window, joints, kinematics)
-            if eef is not None:
-                joints = eef
-        out = plan.copy()
-        out[clock : clock + count + 1, :joint_count] = joints
-        # Rows before the clock row are never commanded when the loop installs where the round trip says; if it
-        # installs earlier, they are the previous plan's, the motion the arm is on.
-        past = np.minimum(anchor + np.arange(clock), previous.shape[0] - 1)
-        out[:clock, :joint_count] = previous[past, :joint_count]
+        return join_from(previous, anchor, chunk, rtt_s * self._action_hz, joint_count, self._kinematics.get(key))
+
+    def _smooth_parts(
+        self,
+        observation: dict[str, Any],
+        per_key: dict[str, Any],
+        rtt_s: float,
+        commanded: Mapping[str, npt.NDArray[np.float64]],
+    ) -> dict[str, Any]:
+        """The reply's `per_key` with each end-effector and torso part (#EEF_SIDES, #PART_POSE_KEYS) joined.
+
+        Per side the hand's position and 6D rotation are one `[rows, 9]` chunk: anchored on the position alone
+        (#MAX_OFFSET_M), filtered and joined on all nine columns, so the rotation takes over at the row the position
+        does, then the rotation's two vectors are made orthonormal again (#orthonormal_rot6). A side whose rotation
+        is absent or of another row count is joined on its position alone. The torso is anchored, filtered and
+        joined on all its columns, as an arm's joints are (#MAX_OFFSET_RAD). Grips, and every other entry, are the
+        model's. A part the loop says it last commanded (`commanded`, keyed by `action.<side>_eef_xyz` or
+        `action.torso`) is anchored on that command, as an arm's joints are (#anchor_row).
+
+        @param observation The observation the reply answers; `state.<side>_eef_xyz` and `state.torso` anchor.
+        @param per_key The reply's `per_key`.
+        @param rtt_s The round trip, seconds.
+        @param commanded Per part key, the position or pose the loop last commanded before the observation.
+        @return A shallow copy of `per_key` with the joined parts as lists of rows; `per_key` itself when none is.
+        """
+        out = dict(per_key)
+        for xyz_key, rot_key, pose_key in EEF_SIDES.values():
+            xyz = _rows(per_key, xyz_key)
+            if xyz is None or xyz.shape[1] != 3:
+                continue
+            rot = _rows(per_key, rot_key)
+            if rot is not None and rot.shape != (xyz.shape[0], 6):
+                rot = None
+            chunk = xyz if rot is None else np.column_stack([xyz, rot])
+            pose = _pose(observation.get(pose_key))
+            joined = self._join_part(xyz_key, chunk, pose, commanded.get(xyz_key), 3, MAX_OFFSET_M, rtt_s)
+            if rot is not None:
+                joined[:, 3:] = orthonormal_rot6(joined[:, 3:], rot)
+                out[rot_key] = joined[:, 3:].tolist()
+            self._previous[xyz_key] = joined
+            out[xyz_key] = joined[:, :3].tolist()
+        for key, pose_key in PART_POSE_KEYS.items():
+            rows = _rows(per_key, key)
+            if rows is None:
+                continue
+            pose = _pose(observation.get(pose_key))
+            joined = self._join_part(key, rows, pose, commanded.get(key), rows.shape[1], MAX_OFFSET_RAD, rtt_s)
+            self._previous[key] = joined
+            out[key] = joined.tolist()
         return out
+
+    def _join_part(
+        self,
+        key: str,
+        chunk: npt.NDArray[np.float64],
+        pose: npt.NDArray[np.float64] | None,
+        commanded: npt.NDArray[np.float64] | None,
+        anchor_columns: int,
+        max_offset: float,
+        rtt_s: float,
+    ) -> npt.NDArray[np.float64]:
+        """One `per_key` part's chunk, filtered from its clock row and joined, on every column, onto the old motion.
+
+        @param key The part's key, for the previous chunk.
+        @param chunk `[rows, columns]`.
+        @param pose The measured pose of the anchor columns, or None when the observation carries none (or one of
+            another width).
+        @param commanded The anchor columns the loop last commanded, or None (#anchor_row).
+        @param anchor_columns The leading columns the measured pose is: the nearest row is found on them alone.
+        @param max_offset Largest distance, in those columns' units, from the measured pose to the nearest row.
+        @param rtt_s The round trip, seconds.
+        @return `[rows, columns]`.
+        """
+        previous = self._previous.get(key)
+        if previous is not None and previous.shape != chunk.shape:
+            previous = None
+        if pose is None or pose.shape[0] != anchor_columns or previous is None:
+            return filter_from(chunk, 0)
+        anchor = anchor_row(previous[:, :anchor_columns], pose, commanded, max_offset)
+        if anchor is None:
+            return filter_from(chunk, 0)
+        return join_from(previous, anchor, chunk, rtt_s * self._action_hz, chunk.shape[1])
+
+
+def join_from(
+    previous: npt.NDArray[np.float64],
+    anchor: int,
+    chunk: npt.NDArray[np.float64],
+    rows_in_flight: float,
+    columns: int,
+    kinematics: seam_join.Kinematics | None = None,
+) -> npt.NDArray[np.float64]:
+    """The chunk filtered from its clock row and its first `columns` joined onto the previous plan's motion there.
+
+    @param previous `[rows, columns or more]` the plan the arm is on.
+    @param anchor Row of `previous` the arm is on at the observation the new chunk answers.
+    @param chunk `[rows, columns or more]` the new chunk; columns past `columns` (a gripper) are filtered only.
+    @param rows_in_flight The round trip in rows.
+    @param columns The leading columns joined.
+    @param kinematics The arm's kinematics, to join its joints in end-effector space, or None.
+    @return `[rows, columns or more]`.
+    """
+    clock, old_rows, times = old_motion(previous[:, :columns], anchor, rows_in_flight)
+    plan = filter_from(chunk, clock)
+    count = min(seam_join.RAMP_ROWS, chunk.shape[0] - 1 - clock)
+    if count < 1:
+        return plan
+    window = plan[clock : clock + count + 1, :columns]
+    now, velocity = seam_join.fit_motion(old_rows, times)
+    joints = seam_join.velocity_blend(now, velocity, window)
+    if kinematics is not None:
+        eef = seam_join.eef_window(old_rows, times, window, joints, kinematics)
+        if eef is not None:
+            joints = eef
+    out = plan.copy()
+    out[clock : clock + count + 1, :columns] = joints
+    # Rows before the clock row are never commanded when the loop installs where the round trip says; if it
+    # installs earlier, they are the previous plan's, the motion the arm is on.
+    past = np.minimum(anchor + np.arange(clock), previous.shape[0] - 1)
+    out[:clock, :columns] = previous[past, :columns]
+    return out
+
+
+def orthonormal_rot6(rows: npt.NDArray[np.float64], fallback: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """6D rotations made orthonormal by Gram-Schmidt on their two 3-vectors, as the model's decode reads them.
+
+    The filter and the blend act on each of the six numbers alone, so their two vectors drift off unit length and off
+    square; Gram-Schmidt keeps the first vector's direction and the plane of the two. Either convention of the wire
+    (`rot6_cols`, `rot6_rows`) is two orthonormal 3-vectors, so this holds for both.
+
+    @param rows `[count, 6]` the filtered, joined rotations.
+    @param fallback `[count, 6]` the model's own rows, taken where a row's vectors are too short or too nearly
+        parallel to say a rotation.
+    @return `[count, 6]`.
+    """
+    a1, a2 = rows[:, :3], rows[:, 3:]
+    n1 = np.linalg.norm(a1, axis=1, keepdims=True)
+    b1 = a1 / np.maximum(n1, _TINY)
+    a2 = a2 - (b1 * a2).sum(axis=1, keepdims=True) * b1
+    n2 = np.linalg.norm(a2, axis=1, keepdims=True)
+    b2 = a2 / np.maximum(n2, _TINY)
+    out = np.column_stack([b1, b2])
+    bad = (n1[:, 0] < _TINY) | (n2[:, 0] < _TINY)
+    out[bad] = fallback[bad]
+    return out
 
 
 def old_motion(
@@ -307,7 +487,10 @@ def filter_from(chunk: npt.NDArray[np.float64], clock: int) -> npt.NDArray[np.fl
 
 
 def anchor_row(
-    previous: npt.NDArray[np.float64], pose: npt.NDArray[np.float64], commanded: npt.NDArray[np.float64] | None
+    previous: npt.NDArray[np.float64],
+    pose: npt.NDArray[np.float64],
+    commanded: npt.NDArray[np.float64] | None,
+    max_offset: float = MAX_OFFSET_RAD,
 ) -> int | None:
     """Row of the previous chunk the loop runs next at the observation, or None for an arm off that plan.
 
@@ -319,14 +502,16 @@ def anchor_row(
     @param pose `[joints]` the measured pose.
     @param commanded The joints last commanded, or None; a whole row as the loop wrote it (the gripper after the
         joints) is fine, only its first `joints` values are read.
+    @param max_offset The farthest the pose may be from the command, and the command from its row: #MAX_OFFSET_RAD
+        for joints, #MAX_OFFSET_M for a hand's position.
     @return The row index, or None.
     """
     if commanded is None:
-        return nearest_row(previous, pose, MAX_OFFSET_RAD)
+        return nearest_row(previous, pose, max_offset)
     commanded = commanded[: previous.shape[1]]
-    if np.linalg.norm(pose - commanded) > MAX_OFFSET_RAD:
+    if np.linalg.norm(pose - commanded) > max_offset:
         return None
-    row = nearest_row(previous, commanded, MAX_OFFSET_RAD)
+    row = nearest_row(previous, commanded, max_offset)
     return None if row is None else min(row + 1, previous.shape[0] - 1)
 
 
@@ -374,6 +559,17 @@ def savgol_filter(rows: npt.NDArray[np.float64], window: int, polyorder: int) ->
     out[:half] = basis[:half] @ (fit @ rows[:window])
     out[count - half :] = basis[half + 1 :] @ (fit @ rows[count - window :])
     return out
+
+
+def _rows(per_key: Mapping[str, Any], key: str) -> npt.NDArray[np.float64] | None:
+    """A `per_key` entry as `[rows, width]` numbers, or None when it is absent, empty or not rows of numbers."""
+    if key not in per_key:
+        return None
+    try:
+        rows = np.asarray(per_key[key], dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    return rows if rows.ndim == 2 and rows.shape[0] > 0 and rows.shape[1] > 0 else None
 
 
 def _pose(value: Any) -> npt.NDArray[np.float64] | None:

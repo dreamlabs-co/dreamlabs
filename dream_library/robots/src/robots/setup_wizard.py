@@ -1787,7 +1787,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
         else:
-            self._refuse(403, "this setup page needs its private address: open the one `dreamcli setup` printed")
+            self._refuse(403, NO_TOKEN_ERROR)
         return False
 
     def do_GET(self) -> None:
@@ -2024,6 +2024,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """
         _log.debug("setup wizard: " + format, *args)
 
+
+## The refusal of a page asked for without the wizard's token: what to add, and where it is. A port an editor
+## forwarded (VS Code or Cursor over ssh opens `localhost:<port>`) reaches the page but never carries the token.
+NO_TOKEN_ERROR = (
+    "this setup page needs its private address: copy the whole link `dreamcli setup` printed in its terminal, "
+    "including the part after ?token=. Opened through a forwarded port (such as localhost:<port> from VS Code or "
+    "Cursor)? Add ?token= and the token from that terminal to the end of this address. The token is new each time "
+    "`dreamcli setup` starts."
+)
 
 ERROR_PAGE = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Dream setup</title>'

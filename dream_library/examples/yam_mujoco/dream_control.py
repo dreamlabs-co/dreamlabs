@@ -178,6 +178,9 @@ def frame_key(name, station=False):
 FRAMES, FRAME_EVERY_STEPS = 9, 4
 ## Width x height of every frame the model sees.
 FRAME_SIZE = (320, 176)
+## Seconds after a reply past which the loop stops executing the chunk and asks again: DreamAPI ends a session with no
+## request for 10 s, so a slow machine (rendering three cameras each step) would otherwise lose the episode.
+ASK_AGAIN_AFTER_S = 8.0
 
 
 def capture(env, windows, keep=True):
@@ -447,7 +450,8 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
                 restarts = 0
                 if not active():
                     break
-                request_times.append(time.monotonic() - started)
+                replied_at = time.monotonic()
+                request_times.append(replied_at - started)
                 print(
                     f"  Dream · {request_times[-1]:.2f}s RTT · {len(request_times)} requests · {executed_rows} actions",
                     flush=True,
@@ -472,11 +476,14 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
                 for l, r in zip(left[: args.actions], right[: args.actions]):
                     if not active():
                         break
+                    if time.monotonic() - replied_at > ASK_AGAIN_AFTER_S:
+                        break  # ask for the next chunk before the session's 10 s idle limit ends it
                     tick = time.monotonic()
                     env.step(l, r)
                     executed_rows += 1
                     kept = steps % FRAME_EVERY_STEPS == 0
-                    images = capture(env, windows, keep=kept)
+                    # Render only when the model gets this step's frames or a viewer shows them.
+                    images = capture(env, windows, keep=kept) if kept or viewer else None
                     if kept:
                         feed(policy, env, windows, args.task, args.model, steps, station=poses)
                     steps += 1

@@ -223,9 +223,9 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "Nothing: the client returns the action and sends the new session with the episode's next requests.",
     ),
     NewSessionReason.EXPIRED: CustomerHelp(
-        "The session sent was ended after it sat idle too long, so the gateway started a new one and the model's "
-        "memory of the episode starts over.",
-        _NEW_EPISODE + " Keep requests flowing while an episode runs.",
+        "The session sent was ended because it had no request for longer than the idle limit (currently 10 seconds), "
+        "so the gateway started a new one and the model's memory of the episode starts over.",
+        _NEW_EPISODE + " Keep each session's requests less than 10 seconds apart while an episode runs.",
     ),
     NewSessionReason.UNKNOWN: CustomerHelp(
         "The gateway no longer holds the session sent, so it started a new one and the model's memory of the "

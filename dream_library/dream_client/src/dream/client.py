@@ -53,6 +53,11 @@ from dream.transport import END_SESSION_PATH, Exchange, Transport, encode
 ## One record per session boundary, so a run log shows how many episodes the gateway saw and why each began.
 _log = logging.getLogger("dream.client")
 
+## Seconds between two requests of one session past which the client warns, once per session, that the gateway's idle
+## limit (10 s today) is near: a session with no request for that long ends, and the next call raises
+## #DreamSessionExpired and starts the episode over. A loop this slow should ask for its next chunk sooner.
+IDLE_WARN_S: float = 8.0
+
 ## Config keys consumed locally and never sent (see `DreamClient.policy()`).
 _CONNECTION_KEYS = ("host", "port", "timeout_ms", "strict", "scheme")
 
@@ -255,6 +260,10 @@ class PolicyClient:
             )
         # None until the gateway assigns one on the first reply, and again after reset_episode().
         self._session_id: str | None = None
+        ## When this session's last reply arrived (`time.monotonic()`), for the idle warning (#IDLE_WARN_S).
+        self._last_reply_s: float | None = None
+        ## The session already warned about (#IDLE_WARN_S), so a slow loop is told once, not on every call.
+        self._idle_warned: str | None = None
         # Called once, with the first request's observation as sent, then None: DreamClient sets it to the reminder
         # to check what the model sees (dream.input_check).
         self._first_request: Callable[[dict[str, Any]], None] | None = None
@@ -305,7 +314,9 @@ class PolicyClient:
         # are joined too. With IK the client builds the chunks itself.
         self._one_arm = _one_arm(self._embodiment) if self._ik is None else None
         fence = self._ik.fence if self._ik is not None and (self._ik.reach or self._ik.region) else None
-        self._smoother = smoothing.SeamSmoother(action_hz, kinematics, pose_keys, fence)
+        # The hands' and the torso's chunks under `per_key` (an EEF fine-tune's answer) are joined too, except with
+        # IK, whose solve reads them as the model answered.
+        self._smoother = smoothing.SeamSmoother(action_hz, kinematics, pose_keys, fence, parts=self._ik is None)
         # Execution horizon, row rate and the sync/async switch (dream.pacing): what the caller's loop asks before
         # every request, and how many rows each reply carries.
         self._pacer = pacing.Pacer(execution_horizon, action_hz, sync_above_ms)
@@ -350,10 +361,12 @@ class PolicyClient:
             `robot`.
         @param commanded Per chunk key (`q_r_chunk`, `q_l_chunk`), the joints the loop last commanded that arm before
             it took the observation (an arm not commanded yet left out; a whole written row, the gripper after the
-            joints, is fine), or None. Never sent: the seam join and the
-            IK use them to take over exactly where the loop is on the previous chunk. Without them the client finds
-            that from the measured joints, which trail the command on a real arm, so each chunk starts a few rows
-            back along the plan.
+            joints, is fine), or None. On an end-effector fine-tune, `action.right_eef_xyz` and `action.left_eef_xyz`
+            the position each hand was last commanded (3 numbers, metres) and `action.torso` the torso pose, keyed as
+            `per_key` answers them.
+            Never sent: the seam join and the IK use them to take over exactly where the loop is on the previous
+            chunk. Without them the client finds that from the measured joints (or hand position), which trail the
+            command on a real arm, so each chunk starts a few rows back along the plan.
         @return The action dict. A fine-tuned model's actions are under `per_key`: one `action.<part>` per part of its
             config's `action`, as rows, one per step (48 for Dream-1). For a robot whose config has `parts`, one per
             action part the model trains, converted back from its answer: rows of the part's width, in its own units
@@ -421,7 +434,8 @@ class PolicyClient:
             # Per chunk key, the joints of the arm it drives, what `commanded` may hold: with IK its spec's, else as
             # many as its measured pose in the observation holds.
             arm_joints = self._ik.joints if self._ik is not None else self._smoother.arm_joints(observation)
-            last = _commanded(commanded, arm_joints)
+            parts = self._smoother.part_widths(observation)
+            last = _commanded(commanded, arm_joints, parts)
             # With IK the model reads the tool poses, and a beta robot's joints and gripper in its own units; the
             # caller's observation, in the arm's, is what the solve and the join read.
             sent = observation if self._ik is None else self._ik.observe(observation)
@@ -656,6 +670,22 @@ class PolicyClient:
             headers[client_ik.HEAD_HEADER] = self._ik.head
         return headers
 
+    def _warn_if_idle(self) -> None:
+        """Logs once per session when this request comes more than #IDLE_WARN_S after the session's last reply: the
+        gateway ends a session with no request for its idle limit (10 s today), so the loop is close to losing its
+        episode. Nothing is sent or changed; the request goes out as it would have."""
+        if self._session_id is None or self._last_reply_s is None or self._idle_warned == self._session_id:
+            return
+        gap_s = time.monotonic() - self._last_reply_s
+        if gap_s > IDLE_WARN_S:
+            self._idle_warned = self._session_id
+            _log.warning(
+                "%.1f s since session %s's last reply: a session with no request for 10 s ends and the next call "
+                "raises DreamSessionExpired, restarting the episode. Ask for the next chunk sooner.",
+                gap_s,
+                self._session_id,
+            )
+
     def _post(self, observation: dict[str, Any]) -> Any:
         """Sends one `/v1/get_action` body, adopts the session id, and maps the envelope.
 
@@ -678,6 +708,7 @@ class PolicyClient:
         if self._first_request is not None:
             first, self._first_request = self._first_request, None
             first(obs)
+        self._warn_if_idle()
         headers = self._headers()
         try:
             response = self._transport.request(request, headers)
@@ -711,14 +742,18 @@ class PolicyClient:
                     _text(status.get("reason")) or "echo",
                 )
             self._session_id = returned
+        if code in (_OK, _OK_NEW_SESSION):
+            self._last_reply_s = time.monotonic()
         if code == _OK:
             return response.get("actions")
         if code == _OK_NEW_SESSION:
             if sent is None or status.get("reason") == _NEW_SESSION_REASON:
                 return response.get("actions")
+            # The gateway's own words, when it gives them, say why (an `expired` one names the idle limit).
+            why = _text(status.get("detail"))
             raise DreamSessionExpired(
                 f"inference session {sent} was replaced by {returned} ({status.get('reason')}): "
-                "the episode restarted server-side",
+                "the episode restarted server-side" + (f". {why}" if why else ""),
                 code=code,
                 reason=_text(status.get("reason")),
             )
@@ -1164,7 +1199,9 @@ def _action_spec(embodiment: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _commanded(
-    commanded: Mapping[str, Any] | None, arm_joints: Mapping[str, int | None]
+    commanded: Mapping[str, Any] | None,
+    arm_joints: Mapping[str, int | None],
+    parts: Mapping[str, int] | None = None,
 ) -> dict[str, npt.NDArray[np.float64]] | None:
     """get_action()'s `commanded` as flat float arrays per chunk key, or None.
 
@@ -1172,16 +1209,33 @@ def _commanded(
     @param arm_joints Per chunk key, the joints of the arm it drives: its spec's with `ik`
         (`client_ik.ClientIK.joints`), else its measured pose's (`smoothing.SeamSmoother.arm_joints`), None when the
         observation carries none.
+    @param parts Per `per_key` part the seam join anchors (`smoothing.SeamSmoother.part_widths`), the numbers a
+        value for it holds: a hand's position, 3, or the torso's pose.
     @return The same keys, each value a 1-D float64 array; None when `commanded` is None.
     @throws DreamObservationError A key is not a chunk key, or a value is not a flat run of finite numbers as long as
         the arm's joints or its written row (the joints, then the gripper); any length when the arm's is None.
     """
     if commanded is None:
         return None
+    parts = parts or {}
     out: dict[str, npt.NDArray[np.float64]] = {}
     for key, value in commanded.items():
+        if key in parts and key not in arm_joints:
+            try:
+                values = np.asarray(value, dtype=np.float64)
+            except (TypeError, ValueError) as error:
+                raise DreamObservationError(f"commanded '{key}' is not numbers: {error}") from None
+            if values.shape != (parts[key],) or not np.isfinite(values).all():
+                raise DreamObservationError(
+                    f"commanded '{key}' must be the {parts[key]} finite numbers the loop last commanded that part "
+                    f"(a hand's position in metres, or the torso's pose); got shape {values.shape}"
+                )
+            out[key] = values
+            continue
         if key not in arm_joints:
-            raise DreamObservationError(f"commanded key {key!r} is not a chunk key; it takes {sorted(arm_joints)}")
+            raise DreamObservationError(
+                f"commanded key {key!r} is not a chunk key; it takes {sorted([*arm_joints, *parts])}"
+            )
         try:
             joints = np.asarray(value, dtype=np.float64)
         except (TypeError, ValueError) as error:

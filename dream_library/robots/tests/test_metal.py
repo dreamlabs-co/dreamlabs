@@ -17,6 +17,7 @@ import can
 import metal_fakes
 import numpy as np
 import pytest
+from shared.contracts import station
 
 from robots import config, damiao, errors, followers, home, metal, metal_gripper, motor_arm, motor_guard, types
 
@@ -954,8 +955,10 @@ def mit_torque(data: bytes, model: str) -> float:
     return metal_fakes.uint_to_float(((data[6] & 0xF) << 8) | data[7], -tmax, tmax, 12)
 
 
-def test_each_joint_frame_carries_the_gravity_torque_of_the_pose_it_read() -> None:
-    """MakerMods' SDK follower's feedforward: each joint's MIT torque is the arm's gravity torque at the read pose."""
+def test_each_joint_frame_carries_the_gravity_torque_of_the_pose_it_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MakerMods' SDK follower's feedforward: each joint's MIT torque is the arm's gravity torque at the read pose.
+    With `DREAM_ARM_GRAVITY_V2` off (unset), as before the flag, all of it from the first frame."""
+    monkeypatch.setattr(station, "ARM_GRAVITY_V2", False)
     rig = fake_rig(pose_deg={**POSE_DEG, 2: -100.0, 3: 60.0})
     rig.send(pose_goal({**POSE_DEG, 2: -100.0, 3: 60.0}))
     want = metal.gravity_nm(tuple(rig.chain.read().q_deg[:6]))
@@ -965,6 +968,56 @@ def test_each_joint_frame_carries_the_gravity_torque_of_the_pose_it_read() -> No
         frames = [data for can_id, data in rig.bus.frames if can_id == motor.can_id and data[:7] != b"\xff" * 7]
         step = 2 * damiao.MOTOR_LIMITS[motor.model][2] / 4095
         assert mit_torque(frames[-1], motor.model) == pytest.approx(torque, abs=step), joint.name
+
+
+def _joint_torques(rig: Rig, name: str) -> list[float]:
+    """The feed-forward torque of every MIT frame sent to one joint so far, N.m."""
+    motor = rig.motor(name)
+    frames = [data for can_id, data in rig.bus.frames if can_id == motor.can_id and data[:7] != b"\xff" * 7]
+    return [mit_torque(data, motor.model) for data in frames if len(data) == 8]
+
+
+def test_with_the_flag_on_the_gravity_torque_eases_in_after_torque_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`DREAM_ARM_GRAVITY_V2` on: the first frame after enable carries none of the gravity torque and the torque climbs
+    to all of it over #motor_arm.GRAVITY_RAMP_S, never falling, as MakerMods' SDK follower does."""
+    monkeypatch.setattr(station, "ARM_GRAVITY_V2", True)
+    pose = {**POSE_DEG, 2: -100.0, 3: 60.0}
+    rig = fake_rig(pose_deg=pose)
+    preloaded = len(_joint_torques(rig, "shoulder_lift"))  # open()'s zero-gain, zero-torque preload frames
+    for _ in range(round(2 * motor_arm.GRAVITY_RAMP_S * metal.ARM.tick_hz)):
+        rig.send(pose_goal(pose))
+    full = metal.capped_gravity_nm(tuple(rig.chain.read().q_deg[:6]))[1]
+    torques = _joint_torques(rig, "shoulder_lift")[preloaded:]
+    step = 2 * damiao.MOTOR_LIMITS[rig.motor("shoulder_lift").model][2] / 4095
+    assert abs(full) > 3.0
+    assert abs(torques[0]) <= step
+    assert abs(torques[2]) < 0.5 * abs(full)
+    assert all(abs(b) >= abs(a) - step for a, b in zip(torques, torques[1:], strict=False))
+    assert torques[-1] == pytest.approx(full, abs=step)
+    rig.chain.close(disable_torque=True)
+    rig.open()
+    sent = len(_joint_torques(rig, "shoulder_lift"))
+    rig.send(pose_goal(pose))
+    rig.send(pose_goal(pose))
+    after = _joint_torques(rig, "shoulder_lift")[sent:]
+    assert after and abs(after[-1]) < 0.5 * abs(full), "a second torque-on eases in again"
+
+
+def test_the_capped_gravity_torque_holds_each_joint_to_the_sdks_limit_and_a_bad_pose_carries_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With `DREAM_ARM_GRAVITY_V2` on the frames carry #metal.capped_gravity_nm(): the model's own torque everywhere in
+    the soft limits (the SDK's caps sit above it), each joint held to #metal.GRAVITY_LIMITS_NM on a model ten times too
+    heavy, and 0 for a reading that is not a number."""
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        q = tuple(rng.uniform(lo, hi) for lo, hi in (j.limits_deg for j in metal.JOINTS[:6]))
+        assert metal.capped_gravity_nm(q) == pytest.approx(metal.gravity_nm(q))
+    heavy = tuple((xyz, rpy, axis, 10 * mass, com) for xyz, rpy, axis, mass, com in metal.LINKS)
+    monkeypatch.setattr(metal, "LINKS", heavy)
+    capped = metal.capped_gravity_nm((0.0, -90.0, 90.0, 0.0, 0.0, 0.0))
+    assert abs(capped[1]) == metal.GRAVITY_LIMITS_NM[1] and abs(capped[2]) == metal.GRAVITY_LIMITS_NM[2]
+    assert metal.capped_gravity_nm((0.0, math.nan, 60.0, 0.0, 0.0, 0.0)) == (0.0,) * 6
 
 
 def _potential_energy(q_deg: list[float]) -> float:

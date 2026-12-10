@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import pathlib
 import time
 from collections.abc import Iterator
@@ -579,6 +580,52 @@ def test_c35_session_replaced_mid_episode_raises_and_adopts(
     assert info.value.code == "DA-0001" and info.value.reason == "unknown"
     new = server.requests[-1].body["session_id"]
     assert new != old and new in server.sessions
+
+
+def test_an_expired_session_says_the_gateways_idle_limit(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]
+) -> None:
+    """An `expired` replacement carries the gateway's detail in the DreamSessionExpired message, so the caller reads
+    the idle limit; a replacement without a detail reads as before."""
+    client.get_action(observation)
+    server.restart()
+    server.lost_reason = "expired"
+    server.lost_detail = "This session had no request for more than 10 s (the idle limit)."
+    with pytest.raises(DreamSessionExpired) as info:
+        client.get_action(observation)
+    assert info.value.reason == "expired"
+    assert str(info.value).endswith("the episode restarted server-side. " + server.lost_detail)
+    server.restart()
+    server.lost_reason, server.lost_detail = "unknown", None
+    with pytest.raises(DreamSessionExpired) as plain:
+        client.get_action(observation)
+    assert str(plain.value).endswith("the episode restarted server-side")
+
+
+def test_a_slow_loop_is_warned_once_before_the_idle_limit(
+    server: FakeDreamAPI,
+    client: PolicyClient,
+    observation: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A request more than IDLE_WARN_S after the session's last reply logs one warning naming the 10 s limit; a
+    second slow request of the same session does not repeat it, and a quick loop is never warned."""
+    from dream import client as client_module
+
+    now = [1000.0]
+    monkeypatch.setattr(client_module.time, "monotonic", lambda: now[0])
+    with caplog.at_level(logging.WARNING, logger="dream.client"):
+        client.get_action(observation)
+        now[0] += 1.0
+        client.get_action(observation)
+        assert not [r for r in caplog.records if "since session" in r.getMessage()], "a quick loop is not warned"
+        now[0] += client_module.IDLE_WARN_S + 0.5
+        client.get_action(observation)
+        now[0] += client_module.IDLE_WARN_S + 0.5
+        client.get_action(observation)
+    warned = [r.getMessage() for r in caplog.records if "since session" in r.getMessage()]
+    assert len(warned) == 1 and "no request for 10 s ends" in warned[0]
 
 
 def test_c36_other_codes_pass_through_with_the_envelope(
