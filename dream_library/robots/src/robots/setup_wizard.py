@@ -135,6 +135,7 @@ from robots import (
     setup_view,
     single_arm,
     so101,
+    user_class,
 )
 
 ## Default bind address: the station is usually headless, and the operator opens the page from a laptop.
@@ -2132,6 +2133,7 @@ def main(
         #robots.setup_access.TOKEN_ENV is not a usable token, or it could not bind.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    user_class.IN_SETUP = True  # the page's class loads are checked under station.SAFE_SOURCES
     # Read before the page is served: a malformed file or a missing key stops the command rather than every Save.
     try:
         account = credentials.load()

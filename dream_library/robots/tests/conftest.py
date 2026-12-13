@@ -755,3 +755,12 @@ def key_check_off(monkeypatch: pytest.MonkeyPatch) -> None:
     from robots import key_check
 
     monkeypatch.setattr(key_check, "switched_on", lambda platform_url: False)
+
+
+@pytest.fixture(autouse=True)
+def _not_in_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts outside the setup page: `robots.setup_wizard.main` marks its process (`user_class.IN_SETUP`),
+    and a test that runs it must not leave the mark for the tests after it."""
+    from robots import user_class
+
+    monkeypatch.setattr(user_class, "IN_SETUP", False)

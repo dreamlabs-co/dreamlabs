@@ -426,6 +426,7 @@ def camera_config(row: dict[str, Any]) -> config.CameraConfig:
 
     @param row A checked camera row: `name`, `source`, `value`, `width`, `height`, `fps`, `rotate`.
     @return The config.
+    @throws ValueError A device address setup_devices.check_address() refuses.
     """
     value = str(row["value"])
     size = {"name": row["name"], "width": row["width"], "height": row["height"], "fps": row["fps"]}
@@ -433,6 +434,7 @@ def camera_config(row: dict[str, Any]) -> config.CameraConfig:
         return config.CameraConfig(**size, serial=value, rotate=row["rotate"])
     if row["source"] == "class":
         return config.CameraConfig(**size, source=value, rotate=row["rotate"])
+    setup_devices.check_address(value)
     device: int | str = int(value) if value.isdigit() else value
     return config.CameraConfig(**size, device=device, rotate=row["rotate"])
 

@@ -37,3 +37,19 @@ SETUP_SO101_MATCH: bool = flag_from_env("DREAM_SETUP_SO101_MATCH", False)
 ## `0`/`false`/`no`/`off`); unset or empty is off: a Maker Arm sends no gravity torque and a Metal arm sends its
 ## SDK-factored torque from the first frame, as before.
 ARM_GRAVITY_V2: bool = flag_from_env("DREAM_ARM_GRAVITY_V2", False)
+
+## Whether the setup page (`dreamcli setup`) checks what it is asked to open. A class of your own it loads (a driver, a
+## camera's `source`) must be in a file owned by this account or root, writable by no one else, in a folder no one else
+## may swap it in (`robots.user_class.load`); a camera address must be a device number, a `/dev` path, or an
+## `rtsp://`, `http://` or `https://` address whose host is not this computer or a link-local address
+## (`robots.setup_devices.check_address`). Read on the station, by the setup page's process, not by any server.
+## `DREAM_SAFE_SOURCES` sets it (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`); unset or empty is on, the second
+## flag here that is: it guards a page anyone holding its link can drive, on every customer's station, where no one
+## sets the variable. `0` opens any file and any address, as before.
+SAFE_SOURCES: bool = flag_from_env("DREAM_SAFE_SOURCES", True)
+
+## Whether a station process other than the setup page (`dreamcli robot up`, `run`) makes the same file check before it
+## runs a class of your own from the station file (`custom.driver`, a camera's `source`; `robots.user_class.load`).
+## Read on the station, not by any server. `DREAM_SAFE_CLASS_FILES` sets it (`1`/`true`/`yes`/`on` or
+## `0`/`false`/`no`/`off`); unset or empty is off: the station file's classes load from any file, as before.
+SAFE_CLASS_FILES: bool = flag_from_env("DREAM_SAFE_CLASS_FILES", False)

@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 import setup_fakes
+from shared.contracts import station
 
-from robots import cameras, errors, robstride, setup_devices
+from robots import cameras, errors, robstride, setup_cameras, setup_devices
 
 
 def usb_interface(
@@ -572,9 +573,10 @@ def test_a_camera_the_scan_misses_is_an_address_opencv_opens_or_a_class(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """ "Don't see your camera?": `module:Class` or `file.py:Class` is a camera class of your own (a file made
-    absolute from here); anything else, a stream address with its port among them, is an OpenCV device."""
+    absolute from here); anything else, a stream address with its port among them, is an OpenCV device (one the
+    setup page's address check takes: a bare `host:port` is refused while DREAM_SAFE_SOURCES is on)."""
     monkeypatch.chdir(tmp_path)
-    for address in ("rtsp://192.168.1.50:554/stream1", "/dev/video4", "4", "192.168.1.50:8080"):
+    for address in ("rtsp://192.168.1.50:554/stream1", "/dev/video4", "4"):
         assert setup_devices.typed_camera(f" {address} ") == {
             "source": "device",
             "value": address,
@@ -590,6 +592,56 @@ def test_a_camera_the_scan_misses_is_an_address_opencv_opens_or_a_class(
     }
     with pytest.raises(ValueError, match="type your camera's address"):
         setup_devices.typed_camera(" ")
+
+
+def test_safe_sources_opens_only_camera_devices_and_network_streams_off_this_computer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With DREAM_SAFE_SOURCES on, the setup page opens a camera address only when it is a device number, a
+    /dev path, or an rtsp:// or http:// address whose host is not this computer or link-local; a file, another
+    protocol, the box itself or the cloud metadata address is refused before OpenCV sees it, wherever the address comes
+    in: typed, previewed, or in a camera row the page opens and saves."""
+    monkeypatch.setattr(station, "SAFE_SOURCES", True)
+    for good in ("4", "/dev/video4", "rtsp://192.168.1.50:554/stream1", "http://198.51.100.7/mjpg/video.mjpg"):
+        setup_devices.check_address(good)
+        assert setup_devices.typed_camera(good)["value"] == good
+    refused = {
+        "/etc/passwd": "a camera is a device number",
+        "file:///etc/passwd": "a camera is a device number",
+        "concat:/a.mp4|/b.mp4": "a camera is a device number",
+        "192.168.1.50:8080": "a camera is a device number",
+        "http://127.0.0.1:8092/api/state": "this computer or a link-local address",
+        "http://localhost/x.jpg": "this computer or a link-local address",
+        "http://[fe80::1]/latest/meta-data/": "this computer or a link-local address",
+        "rtsp://[::1]/stream": "this computer or a link-local address",
+        "http://0.0.0.0/": "this computer or a link-local address",
+    }
+    for bad, said in refused.items():
+        with pytest.raises(ValueError, match=said):
+            setup_devices.check_address(bad)
+    with pytest.raises(ValueError, match="this computer or a link-local address"):
+        setup_devices.typed_camera("http://127.0.0.1:9/")
+    with pytest.raises(ValueError, match="this computer or a link-local address"):
+        setup_devices.preview_jpeg("device", "http://[fe80::1]/x", 640, 480, 30)
+    row = {
+        "name": "top",
+        "source": "device",
+        "value": "/etc/passwd",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "rotate": 0,
+    }
+    with pytest.raises(ValueError, match="a camera is a device number"):
+        setup_cameras.camera_config(row)
+
+
+def test_safe_sources_off_leaves_camera_addresses_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With DREAM_SAFE_SOURCES off (unset), any address OpenCV opens is still taken: nothing is refused."""
+    monkeypatch.setattr(station, "SAFE_SOURCES", False)
+    for address in ("/etc/passwd", "http://127.0.0.1:8092/", "http://[fe80::1]/"):
+        setup_devices.check_address(address)
+        assert setup_devices.typed_camera(address)["value"] == address
 
 
 def test_preview_takes_a_picture_through_a_camera_class_and_releases_it(tmp_path: pathlib.Path) -> None:

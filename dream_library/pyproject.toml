@@ -1,6 +1,6 @@
 [project]
 name = "dreamlabs"
-version = "1.0.60"
+version = "1.0.63"
 description = "The dream library: the robots package with its dreamcli station command, and the DreamAPI policy client (import dream, from dreamlabs-client), as one pip install."
 readme = "README.md"
 license = "Apache-2.0"

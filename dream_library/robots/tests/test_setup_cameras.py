@@ -163,12 +163,12 @@ def test_a_head_camera_is_never_called_swapped_with_a_wrist_camera() -> None:
 
 
 def test_the_bank_holds_a_role_open_and_shows_what_the_model_sees() -> None:
-    cams = FakeCameras({"cam-a": np.zeros((480, 640, 3), dtype=np.uint8)})
+    cams = FakeCameras({"/dev/cam-a": np.zeros((480, 640, 3), dtype=np.uint8)})
     bank = setup_cameras.CameraBank(cams, (640, 360))
     row = {
         "name": "wrist_l",
         "source": "device",
-        "value": "cam-a",
+        "value": "/dev/cam-a",
         "width": 640,
         "height": 480,
         "fps": 30,
@@ -179,7 +179,7 @@ def test_the_bank_holds_a_role_open_and_shows_what_the_model_sees() -> None:
     assert bank.roles() == ["wrist_l"]
     model = setup_cameras.decode_jpeg(bank.model_jpeg("wrist_l") or b"")
     assert model.shape == (360, 640, 3)
-    assert bank.open(row) and cams.opened == ["cam-a"]  # the same row keeps the camera open
+    assert bank.open(row) and cams.opened == ["/dev/cam-a"]  # the same row keeps the camera open
     bank.release()
     assert bank.roles() == [] and bank.model_jpeg("wrist_l") is None
 
@@ -189,13 +189,13 @@ def test_a_camera_that_stops_is_opened_again_and_said_to_be_reconnecting_meanwhi
 ) -> None:
     monkeypatch.setattr(setup_cameras, "WATCH_S", 0.01)
     monkeypatch.setattr(setup_cameras, "REOPEN_BACKOFF_S", (0.3, 0.02))
-    cams = FakeCameras({"cam-a": np.zeros((480, 640, 3), dtype=np.uint8)})
+    cams = FakeCameras({"/dev/cam-a": np.zeros((480, 640, 3), dtype=np.uint8)})
     readers: list[FakeReader] = []
     unplugged = threading.Event()
 
     def open_reader(camera: config.CameraConfig) -> FakeReader:
         if unplugged.is_set():
-            raise errors.CameraError("camera 'wrist_l' could not open device 'cam-a'")
+            raise errors.CameraError("camera 'wrist_l' could not open device '/dev/cam-a'")
         readers.append(cams(camera))
         return readers[-1]
 
@@ -209,7 +209,7 @@ def test_a_camera_that_stops_is_opened_again_and_said_to_be_reconnecting_meanwhi
     row = {
         "name": "wrist_l",
         "source": "device",
-        "value": "cam-a",
+        "value": "/dev/cam-a",
         "width": 640,
         "height": 480,
         "fps": 30,
@@ -226,15 +226,16 @@ def test_a_camera_that_stops_is_opened_again_and_said_to_be_reconnecting_meanwhi
     assert not bank.is_open("wrist_l") and bank.roles() == [] and len(readers) == 1
     unplugged.clear()
     wait_for(lambda: bank.states()["wrist_l"]["state"] == "live")
-    assert bank.is_open("wrist_l") and len(readers) == 2 and cams.opened == ["cam-a", "cam-a"]
+    assert bank.is_open("wrist_l") and len(readers) == 2 and cams.opened == ["/dev/cam-a", "/dev/cam-a"]
     bank.release()
     assert bank.states() == {} and all(reader.stopped for reader in readers)
 
 
 def test_a_camera_that_opens_but_delivers_nothing_is_reported_and_released(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(setup_cameras, "FIRST_FRAME_S", 0.2)
-    bank = setup_cameras.CameraBank(FakeCameras({"cam-b": None}), (640, 360))
-    row = {"name": "top", "source": "device", "value": "cam-b", "width": 640, "height": 480, "fps": 30, "rotate": 0}
+    bank = setup_cameras.CameraBank(FakeCameras({"/dev/cam-b": None}), (640, 360))
+    row = {"name": "top", "source": "device", "value": "/dev/cam-b", "width": 640, "height": 480, "fps": 30}
+    row["rotate"] = 0
     with pytest.raises(ValueError, match="delivered no frame"):
         bank.open(row)
     assert bank.roles() == []

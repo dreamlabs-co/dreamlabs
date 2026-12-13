@@ -31,13 +31,18 @@ opens it.
 """
 
 import errno
+import ipaddress
 import logging
 import os
 import pathlib
 import re
 import shlex
+import socket
 import time
+import urllib.parse
 from typing import Any
+
+from shared.contracts import station
 
 from robots import camera_users, config, errors, robstride, user_class
 from robots import cameras as camera_module
@@ -154,6 +159,49 @@ def typed_arm(address: str) -> dict[str, Any]:
     }
 
 
+## The address schemes a typed camera may use while `station.SAFE_SOURCES` is on: network cameras' streams.
+CAMERA_SCHEMES: frozenset[str] = frozenset({"rtsp", "rtsps", "http", "https"})
+
+
+def check_address(value: str) -> None:
+    """Refuses a camera address the setup page should not open while `station.SAFE_SOURCES` is on.
+
+    A camera is a device number, a `/dev` path that stays under `/dev`, or an `rtsp://`, `rtsps://`, `http://` or
+    `https://` address whose host is not this computer, an unspecified address or a link-local one (where a cloud
+    machine's metadata service answers). A camera on the local network is allowed: that is where network cameras are.
+    OpenCV would otherwise open any file on this computer and any address it can reach, for anyone the page answers.
+    With the switch off, nothing is refused.
+
+    @param value The address as typed or saved.
+    @throws ValueError The address is none of those, or its host is refused or does not resolve.
+    """
+    if not station.SAFE_SOURCES or value.isdigit():
+        return
+    if value.startswith("/dev/"):
+        if not os.path.realpath(value).startswith("/dev/"):
+            raise ValueError(f"{value}: a camera path must stay under /dev (DREAM_SAFE_SOURCES is on)")
+        return
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme.lower() not in CAMERA_SCHEMES or not parts.hostname:
+        raise ValueError(
+            f"{value}: a camera is a device number, a /dev path, or an rtsp:// or http:// address "
+            "(DREAM_SAFE_SOURCES is on)"
+        )
+    try:
+        found = socket.getaddrinfo(parts.hostname, parts.port or None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"{value}: {parts.hostname} does not resolve here: {exc}") from exc
+    for *_, sockaddr in found:
+        address = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
+        mapped = getattr(address, "ipv4_mapped", None)
+        address = mapped or address
+        if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
+            raise ValueError(
+                f"{value}: {parts.hostname} is {address}, this computer or a link-local address, which a camera "
+                "address may not name (DREAM_SAFE_SOURCES is on)"
+            )
+
+
 def typed_camera(address: str) -> dict[str, Any]:
     """A camera the scan does not list ("Mine isn't listed"): a camera class of your own, or anything OpenCV opens.
 
@@ -163,7 +211,7 @@ def typed_camera(address: str) -> dict[str, Any]:
 
     @param address The address or class, as the operator typed it.
     @return A cameras() entry, `bound` #TYPED.
-    @throws ValueError The address is empty.
+    @throws ValueError The address is empty, or check_address() refuses it.
     """
     value = address.strip()
     if not value:
@@ -172,6 +220,7 @@ def typed_camera(address: str) -> dict[str, Any]:
     if "://" not in value and module and name.isidentifier():
         path = user_class.path(value, "camera class", pathlib.Path.cwd())
         return {"source": "class", "value": path, "label": f"Your camera class {path}", "bound": TYPED}
+    check_address(value)
     return {"source": "device", "value": value, "label": value, "bound": TYPED}
 
 
@@ -662,8 +711,9 @@ def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> 
     @param fps Frame rate to request.
     @return The JPEG.
     @throws ValueError The source is unknown, this account may not open the camera's `/dev` node
-        (camera_access_help()), or the camera cannot be opened or delivers no frame.
-    @throws ConfigError A camera class does not load.
+        (camera_access_help()), check_address() refuses the address, or the camera cannot be opened or delivers no
+        frame.
+    @throws ConfigError A camera class does not load, or user_class.check_owned() refuses its file.
     """
     import cv2
 
@@ -702,6 +752,7 @@ def preview_jpeg(source: str, value: str, width: int, height: int, fps: int) -> 
         finally:
             rs.release()
     elif source == "device":
+        check_address(value)
         node = f"/dev/video{value}" if value.isdigit() else value
         if node.startswith("/dev/") and _access_denied(node):  # a typed address can be a stream or a file
             raise ValueError(camera_access_help(over_ssh(), multiplexer()))
