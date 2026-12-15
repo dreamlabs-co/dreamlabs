@@ -535,6 +535,96 @@ def home_path(state, seconds=2.0, hz=20.0):
     return path
 
 
+## The objects a seeded scene moves, by body: their free joint and the radius (metres) of the table they cover
+## (the banana's 14 cm length, half of it; the others their own radius), what placement keeps apart.
+ITEMS = {
+    "apple": ("apple_free", 0.035),
+    "banana": ("banana_free", 0.075),
+    "orange": ("orange_free", 0.033),
+    "water_bottle": ("bottle_free", 0.03),
+}
+## The containers a seeded scene moves, by body, with the radius of the table each covers: the bowl's 83 mm rim, the
+## plate's 69 mm plus its rolled edge.
+CONTAINER_BODIES = {"bowl": 0.083, "plate": 0.074}
+## Where a seeded scene puts things, (x min, x max, y min, y max) in metres on the table top: the containers in a strip
+## in front of the arms, as the fixed scene has them, and the objects anywhere between the arms' reach and the
+## containers' far edge. The fixed scene's own spots all lie inside these.
+CONTAINER_AREA = (-0.24, 0.24, -0.10, 0.0)
+ITEM_AREA = (-0.26, 0.26, -0.13, 0.16)
+## The gap (metres) a seeded scene keeps between any two things' covered radii.
+CLEARANCE = 0.02
+## Where the arms at rest come down near the table: every part of either arm below 0.92 m lies at |x| of 0.204 m or
+## more and y of 0.008 m or more (measured at home). A seeded scene keeps everything's covered radius, plus
+## #CLEARANCE, out of that corner, or the arms knock it over as they settle.
+ARM_KEEP_OUT = (0.20, 0.0)
+## How far a seeded scene dims or brightens the two lights: their diffuse colour times a factor in this range.
+LIGHT_RANGE = (0.8, 1.2)
+
+
+def seed_arg(text):
+    """An argparse type for a scene seed: a whole number, 0 or more (numpy's generator refuses a negative one).
+
+    @param text The argument as typed.
+    @return The seed.
+    @throws argparse.ArgumentTypeError For anything else, so the parser prints its usage instead of a traceback.
+    """
+    if not (text.isascii() and text.isdigit()):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a seed: use a whole number, 0 or more")
+    return int(text)
+
+
+def scene_layout(seed):
+    """The positions a seed gives the scene's containers and objects; the same seed always gives the same scene.
+
+    Containers are placed first, in #CONTAINER_AREA, then each object in #ITEM_AREA with a random turn about the
+    vertical, each at least #CLEARANCE from everything placed before it and clear of the resting arms
+    (#ARM_KEEP_OUT); a draw that cannot fit them all starts again.
+    The cameras never move: the model was trained on the calibrated station views.
+    @param seed A whole number, 0 or more.
+    @return `{"containers": {body: (x, y)}, "items": {body: (x, y, yaw)}, "light": factor}`.
+    """
+    if seed < 0:
+        raise ValueError(f"seed {seed}: a seed is a whole number, 0 or more")
+    rng = np.random.default_rng(seed)
+    for _ in range(1000):
+        placed = []
+        containers, items = {}, {}
+        for body, radius in CONTAINER_BODIES.items():
+            spot = _free_spot(rng, CONTAINER_AREA, radius, placed)
+            if spot is None:
+                break
+            containers[body] = spot
+            placed.append((spot, radius))
+        for body, (_, radius) in ITEMS.items():
+            spot = _free_spot(rng, ITEM_AREA, radius, placed)
+            if spot is None:
+                break
+            items[body] = (*spot, float(rng.uniform(0, 2 * np.pi)))
+            placed.append((spot, radius))
+        if len(containers) == len(CONTAINER_BODIES) and len(items) == len(ITEMS):
+            return {"containers": containers, "items": items, "light": float(rng.uniform(*LIGHT_RANGE))}
+    raise RuntimeError(f"no scene fits seed {seed}")
+
+
+def _under_an_arm(spot, radius):
+    """Whether a circle of `radius` at `spot` comes within #CLEARANCE of where a resting arm reaches (#ARM_KEEP_OUT)."""
+    reach = radius + CLEARANCE
+    return abs(spot[0]) + reach > ARM_KEEP_OUT[0] and spot[1] + reach > ARM_KEEP_OUT[1]
+
+
+def _free_spot(rng, area, radius, placed, tries=200):
+    """A random spot in `area` whose circle of `radius` keeps #CLEARANCE from every placed one and from the resting
+    arms (_under_an_arm()), or None."""
+    x0, x1, y0, y1 = area
+    for _ in range(tries):
+        spot = (float(rng.uniform(x0, x1)), float(rng.uniform(y0, y1)))
+        if not _under_an_arm(spot, radius) and all(
+            np.hypot(spot[0] - p[0], spot[1] - p[1]) >= radius + r + CLEARANCE for p, r in placed
+        ):
+            return spot
+    return None
+
+
 class YamEnv:
     """Position servo control at 20 Hz, physics at 500 Hz. No API calls required."""
 
@@ -543,13 +633,39 @@ class YamEnv:
         self.model = mujoco.MjModel.from_xml_string(build_xml())
         self.data = mujoco.MjData(self.model)
         self.renderer = None
+        ## The seed of the scene on the table, or None for the fixed scene.
+        self.seed = None
+        ## Whether the scene is as the last reset() left it: no trial has run in it since. A trial takes this mark
+        ## when it starts (dream_control.main) and clears it, so a trial log tells a scene placed from `seed` from one
+        ## an earlier trial already moved things in.
+        self.fresh = True
+        self._fixed_body_pos = {body: self.model.body(body).pos.copy() for body in CONTAINER_BODIES}
+        self._fixed_lights = self.model.light_diffuse.copy()
         self.reset()
 
-    def reset(self):
+    def reset(self, seed=None):
         """Reset the scene and open the grippers.
+
+        With a seed the containers and objects are placed by scene_layout() and the lights dimmed or brightened a
+        little; without one the scene is the fixed one, as it always was.
+        @param seed An integer for a varied scene, or None for the fixed scene.
         @return The state after the reset, as state() reports it.
         """
+        for body, pos in self._fixed_body_pos.items():
+            self.model.body(body).pos[:] = pos
+        self.model.light_diffuse[:] = self._fixed_lights
         mujoco.mj_resetData(self.model, self.data)
+        self.seed = seed
+        self.fresh = True
+        if seed is not None:
+            layout = scene_layout(seed)
+            for body, (x, y) in layout["containers"].items():
+                self.model.body(body).pos[:2] = (x, y)
+            for body, (x, y, yaw) in layout["items"].items():
+                qpos = self.data.joint(ITEMS[body][0]).qpos
+                qpos[:2] = (x, y)
+                qpos[3:7] = (np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2))
+            self.model.light_diffuse[:] = np.clip(self._fixed_lights * layout["light"], 0, 1)
         for side in ("left", "right"):
             for sign in (-1, 1):
                 name = f"{side}_finger_{sign}"
@@ -620,8 +736,11 @@ def main():
     parser.add_argument("--show-side-panel", action="store_true", help="Show native MuJoCo controls")
     parser.add_argument("--headless", action="store_true", help="Run a two-second smoke check")
     parser.add_argument("--frames", type=Path, help="Save the three camera images as PNG")
+    parser.add_argument("--seed", type=seed_arg, help="Place the objects and containers from this seed (0 or more)")
     args = parser.parse_args()
     env = YamEnv()
+    if args.seed is not None:
+        env.reset(seed=args.seed)
     try:
         home = HOME
         if args.headless:

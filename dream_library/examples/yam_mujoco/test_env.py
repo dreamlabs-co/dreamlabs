@@ -1,7 +1,9 @@
 """Run with python -m unittest -v. Fixtures are independent URDF FK outputs."""
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -145,17 +147,19 @@ class DreamContractTests(unittest.TestCase):
         full, _ = validate_chunk(env, actions, 48)
         self.assertEqual(full[30, 1], 0.0)
 
-    def _run_with_policies(self, replies, model="dreamlabs/test-yam-joints"):
+    def _run_with_policies(self, replies, model="dreamlabs/test-yam-joints", env=None):
         """Runs one task on fake dream client policies: each opened policy answers the next of `replies` (an action
         dict, or an exception to raise), and the run stops after the first chunk.
+        `env` runs it in a scene of the caller's, as the viewer runs each task in its one scene; None makes a fresh one.
         @return The configs the policies were opened with, and each policy's calls."""
         import threading
         from unittest.mock import patch
 
         from dream_control import main
 
-        env = YamEnv()
-        self.addCleanup(env.close)
+        if env is None:
+            env = YamEnv()
+            self.addCleanup(env.close)
         stop = threading.Event()
         opened, answers = [], iter(replies)
 
@@ -186,13 +190,34 @@ class DreamContractTests(unittest.TestCase):
                 if keep:
                     window.append("jpeg")
 
+        # The trial log goes to a folder of the test's own, never the user's ~/.config/dream-yam-sim.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.trial_log = Path(folder.name) / "trials.jsonl"
         with (
             patch("dream_control.settings", return_value={"DREAM_API_KEY": "test"}),
             patch("dream_control.capture", side_effect=fake_capture),
             patch("dream_control.open_policy", side_effect=open_policy),
+            patch("credentials.config_dir", return_value=Path(folder.name)),
         ):
             main(["--headless"] + (["--model", model] if model else []), shared_env=env, stop_event=stop)
         return env, opened
+
+    def test_only_the_first_trial_after_a_reset_is_logged_fresh(self):
+        """Sri's review of #2426: the viewer runs every task in its one scene, so after `/reset 7` a second trial starts
+        where the first left the objects and was still logged `seed: 7`. It is logged `fresh: false` now, and the
+        next reset makes the scene fresh again."""
+        chunk = {"q_l_chunk": [[0.2, 0, 0, 0, 0, 0, 1]], "q_r_chunk": [[0.2, 0, 0, 0, 0, 0, 1]]}
+        env = YamEnv()
+        self.addCleanup(env.close)
+        logged = []
+        for reset in (7, None, 7):
+            if reset is not None:
+                env.reset(seed=reset)
+            self._run_with_policies([chunk], env=env)
+            (trial,) = [json.loads(line) for line in self.trial_log.read_text().splitlines()]
+            logged.append((trial["seed"], trial["fresh"]))
+        self.assertEqual(logged, [(7, True), (7, False), (7, True)])
 
     def test_a_server_side_episode_restart_asks_again_up_to_three_times(self):
         class DreamSessionExpired(Exception):
@@ -234,6 +259,10 @@ class DreamContractTests(unittest.TestCase):
         self.assertTrue(all(abs((b - a) - 0.2) < 1e-3 for a, b in zip(stamps, stamps[1:])), "0.2 s apart")
         self.assertNotIn("ik", opened[0].config, "a joints-only model reads no hand pose")
         self.assertAlmostEqual(env.data.actuator("left_joint1").ctrl[0], 0.0)
+        (trial,) = [json.loads(line) for line in self.trial_log.read_text().splitlines()]
+        self.assertEqual(
+            (trial["task"], trial["result"], trial["ended"]), ("put apple into the bowl", "failure", "stopped")
+        )
 
     def test_a_model_that_reads_hand_poses_is_reopened_on_the_station_keys(self):
         refusal = RuntimeError(
@@ -454,10 +483,13 @@ class DreamContractTests(unittest.TestCase):
                     window.append("jpeg")
 
         printed = io.StringIO()
+        folder = tempfile.TemporaryDirectory()  # the trial log's, never the user's ~/.config/dream-yam-sim
+        self.addCleanup(folder.cleanup)
         with (
             patch("dream_control.settings", return_value={"DREAM_API_KEY": "test"}),
             patch("dream_control.capture", side_effect=fake_capture),
             patch("dream_control.open_policy", return_value=FakePolicy()),
+            patch("credentials.config_dir", return_value=Path(folder.name)),
             patch("dream_control.aim_viewer"),
             patch("camera_panel.CameraPanel"),
             patch.object(env, "step", side_effect=step),

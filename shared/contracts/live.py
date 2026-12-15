@@ -38,6 +38,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import typing
 
@@ -283,6 +284,13 @@ def unpack_video_header(message: bytes) -> VideoHeader:
 
 ## A string field of `hello`: a camera name, the codec string or the agent version, bounded by #HELLO_MAX_FIELD_CHARS.
 HelloField = typing.Annotated[str, pydantic.StringConstraints(max_length=HELLO_MAX_FIELD_CHARS)]
+
+
+## The robot id of a record-only link: `rec_` and 32 lowercase hex digits, the id the dream client makes for its
+## recorder (`f"rec_{uuid.uuid4().hex}"`), never a registered robot's. The relay refuses any other id on a
+## record-only `hello` while `LIVE_RECORD_ONLY_ID_CHECK` is on, since such a link is authorized by its key alone and
+## stores under the id it names.
+RECORD_ONLY_ROBOT_ID: re.Pattern[str] = re.compile(r"rec_[0-9a-f]{32}")
 
 
 class Hello(pydantic.BaseModel):

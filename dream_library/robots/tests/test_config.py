@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from shared.contracts import station
 
 from robots import config, errors, gripper_force
 
@@ -763,3 +764,35 @@ def test_exposure_section_is_parsed_and_checked(tmp_path: Any) -> None:
     ]:
         with pytest.raises(errors.ConfigError, match=message):
             load_with(tmp_path, bad)
+
+
+@pytest.mark.parametrize("value", ["320x176", "640x320", "512x288", "639x360"])
+def test_policy_image_size_below_640x360_is_refused_with_the_flag_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """With `DREAM_POLICY_IMAGE_MIN` on, a size narrower than 640 or shorter than 360 is a ConfigError naming both."""
+    monkeypatch.setattr(station, "POLICY_IMAGE_MIN", True)
+
+    with pytest.raises(errors.ConfigError, match=f"'policy_image_size' is {value}, smaller than 640x360"):
+        load_variant(tmp_path, policy_image_size=value)
+
+
+@pytest.mark.parametrize("value", ["640x360", "1280x720", "960x540"])
+def test_policy_image_size_of_640x360_or_larger_loads_with_the_flag_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """With `DREAM_POLICY_IMAGE_MIN` on, 640x360 and anything larger load as written, the default included."""
+    monkeypatch.setattr(station, "POLICY_IMAGE_MIN", True)
+
+    width, height = (int(n) for n in value.split("x"))
+    assert load_variant(tmp_path, policy_image_size=value).policy_image_size == (width, height)
+    assert load_variant(tmp_path).policy_image_size == (640, 360)
+
+
+def test_policy_image_size_below_640x360_loads_with_the_flag_off(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off, the shipped behaviour: any size loads."""
+    monkeypatch.setattr(station, "POLICY_IMAGE_MIN", False)
+
+    assert load_variant(tmp_path, policy_image_size="320x176").policy_image_size == (320, 176)

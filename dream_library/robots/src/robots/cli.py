@@ -1093,7 +1093,11 @@ def run(argv: Sequence[str] | None = None, *, out: IO[str] = sys.stdout) -> int:
             return examples.self_test(args.name, out=out)
         return examples.run(
             args.name,
-            [*(["--show-side-panel"] if args.show_side_panel else []), *(["--verbose"] if args.verbose else [])],
+            [
+                *(["--show-side-panel"] if args.show_side_panel else []),
+                *(["--verbose"] if args.verbose else []),
+                *(["--seed", str(args.seed)] if args.seed is not None else []),
+            ],
             out=out,
         )
     station_paths = paths(args.home)
@@ -1198,6 +1202,18 @@ def _holding_arms(paths: Paths, holder: str, out: IO[str], command: Callable[[],
         return 1
     with lock:
         return command()
+
+
+def _scene_seed(text: str) -> int:
+    """`dreamcli example yam-mujoco --seed`: a whole number, 0 or more, the example's scene seed.
+
+    @param text The argument as typed.
+    @return The seed.
+    @throws argparse.ArgumentTypeError For anything else (a negative seed ended the example in a numpy traceback).
+    """
+    if not (text.isascii() and text.isdigit()):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a seed: use a whole number, 0 or more")
+    return int(text)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1324,6 +1340,11 @@ def _parser() -> argparse.ArgumentParser:
     example.add_argument("name", nargs="?", help="the example; leave it out for the list")
     example.add_argument("--show-side-panel", action="store_true", help="yam-mujoco: show MuJoCo's settings panels")
     example.add_argument("--verbose", action="store_true", help="yam-mujoco: print every inference and adjustment")
+    example.add_argument(
+        "--seed",
+        type=_scene_seed,
+        help="yam-mujoco: start from the scene this seed places, 0 or more (the objects and containers moved)",
+    )
     example.add_argument(
         "--self-test", action="store_true", help="run the example's headless check, then exit (no display, no key)"
     )

@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import importlib.metadata
 import io
 import json
 import logging
@@ -19,7 +20,8 @@ from urllib.parse import urlsplit
 import mujoco
 import numpy as np
 from PIL import Image
-from yam_env import YamEnv, aim_viewer
+from tasks import judge
+from yam_env import YamEnv, aim_viewer, seed_arg
 
 
 def settings():
@@ -176,8 +178,9 @@ def frame_key(name, station=False):
 
 ## Frames in every camera window, and control steps (50 ms each, simulated time) between two of them: 0.2 s apart.
 FRAMES, FRAME_EVERY_STEPS = 9, 4
-## Width x height of every frame the model sees.
-FRAME_SIZE = (320, 176)
+## Width x height of every frame sent, as a station sends them: the model shrinks each to 320x176 itself, and a steered
+## checkpoint's planner needs the head camera at 640x360 or larger.
+FRAME_SIZE = (640, 360)
 ## Seconds after a reply past which the loop stops executing the chunk and asks again: DreamAPI ends a session with no
 ## request for 10 s, so a slow machine (rendering three cameras each step) would otherwise lose the episode.
 ASK_AGAIN_AFTER_S = 8.0
@@ -321,6 +324,61 @@ class RunViewerSync:
         return True
 
 
+def record_trial(env, args, ended, seconds, requests, actions, fresh, log=None):
+    """Says whether the trial's task succeeded, and appends the labelled trial to the trial log.
+
+    The verdict is tasks.judge() on the scene as the trial left it: success, failure, or no automatic check for a task
+    it does not know. The log is one JSON object per line, in the example's own folder (`trials.jsonl` beside the saved
+    key) unless `log` names another file, so many trials over many seeds can be read back as labelled attempts. `fresh`
+    says whether the trial started from the scene `seed` placed (or the fixed scene, for no seed): a second trial in
+    the same scene, without a reset between, starts where the first left things, and is logged `"fresh": false`.
+    Each line names the `dreamlabs` version too: a seed gives the same scene only within one version, since a release
+    may change how scene_layout() places things.
+    @param env The environment the trial ran in.
+    @param args The trial's settings: task, model, actions.
+    @param ended Why the trial ended: `time` (its seconds ran out), `stopped` or `viewer_closed`.
+    @param seconds How long it ran, wall clock.
+    @param requests How many responses the model gave.
+    @param actions How many action rows were executed.
+    @param fresh Whether the trial started from the scene as the last reset left it (`YamEnv.fresh`).
+    @param log The log file; None is `trials.jsonl` in the example's config folder.
+    @return The verdict, as tasks.judge() gives it.
+    """
+    verdict = judge(env, args.task)
+    if verdict["result"] is None:
+        print(f"  Result: not checked · {verdict['reason']}", flush=True)
+    else:
+        print(f"  Result: {verdict['result']} · {verdict['reason']}", flush=True)
+    if log is None:
+        from credentials import config_dir
+
+        log = config_dir() / "trials.jsonl"
+    try:
+        library = importlib.metadata.version("dreamlabs")
+    except importlib.metadata.PackageNotFoundError:
+        library = None  # a copy of the folder run without the dream library installed
+    entry = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "task": args.task,
+        "model": args.model,
+        "seed": env.seed,
+        "dreamlabs": library,
+        "fresh": fresh,
+        "result": verdict["result"],
+        "reason": verdict["reason"],
+        "ended": ended,
+        "seconds": round(seconds, 1),
+        "requests": requests,
+        "actions": actions,
+    }
+    try:
+        with open(log, "a") as file:
+            file.write(json.dumps(entry) + "\n")
+    except OSError as error:
+        print(f"  Trial log not written: {error}", flush=True)
+    return verdict
+
+
 def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collision_view=None):
     """Run this module entry point.
     @param argv Optional command-line arguments.
@@ -340,6 +398,9 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Render and validate observation without calling API")
     parser.add_argument("--quiet", action="store_true", help="Compact progress and one final summary")
+    parser.add_argument(
+        "--seed", type=seed_arg, help="Start from a scene placed by this seed, 0 or more (not with a shared scene)"
+    )
     args = parser.parse_args(argv)
     if not 1 <= args.actions <= 48 or not np.isfinite(args.seconds) or args.seconds <= 0 or not args.task.strip():
         parser.error("Use 1–48 actions, positive finite seconds, and a nonempty task.")
@@ -360,6 +421,8 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
     if not key and not args.dry_run:
         parser.error("Use /login, set DREAM_API_KEY, or configure ~/.dreamlabs/credentials.")
     env = shared_env if shared_env is not None else YamEnv()
+    if shared_env is None and args.seed is not None:
+        env.reset(seed=args.seed)
     policy = None
     request_times, adjustments = [], []
     executed_rows = 0
@@ -375,6 +438,8 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
         if args.dry_run:
             print(f"Dry run OK: task={args.task!r}, model={args.model}, {FRAMES} frames x 3 cameras. No API call.")
             return
+        # This trial starts from the scene as reset() left it only once: the next one in the same scene does not.
+        started_fresh, env.fresh = env.fresh, False
         import mujoco.viewer
 
         if collision_view is None:
@@ -415,6 +480,7 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
             policy = open_policy(policy_config(args.model, gateway, poses), key)
             feed(policy, env, windows, args.task, args.model, steps, every=0, station=poses)
             restarts = 0
+            trial_started = time.monotonic()
             while active():
                 started = time.monotonic()
                 future = pool.submit(policy.get_action)
@@ -493,6 +559,15 @@ def main(argv=None, shared_env=None, shared_viewer=None, stop_event=None, collis
                         sync(viewer)
                         cameras.update(images)
                     time.sleep(max(0, 0.05 - (time.monotonic() - tick)))
+            if stop_event is not None and stop_event.is_set():
+                ended = "stopped"
+            elif viewer is not None and not viewer.is_running():
+                ended = "viewer_closed"
+            else:
+                ended = "time"
+            record_trial(
+                env, args, ended, time.monotonic() - trial_started, len(request_times), executed_rows, started_fresh
+            )
     finally:
         if policy is not None:
             try:

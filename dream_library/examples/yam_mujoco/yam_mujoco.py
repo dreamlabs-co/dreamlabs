@@ -12,6 +12,7 @@ from pathlib import Path
 
 from credentials import config_dir, login
 from dream_control import BETA_MODEL, is_task, resolve_model, settings
+from yam_env import seed_arg
 from prompt_toolkit import print_formatted_text
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.patch_stdout import patch_stdout
@@ -28,6 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description="Dream YAM Sim: enter a task to control simulated arms with Dream.")
     parser.add_argument("--show-side-panel", action="store_true", help="Show the native MuJoCo settings and controls")
     parser.add_argument("--verbose", action="store_true", help="Show every inference and limit adjustment")
+    parser.add_argument("--seed", type=seed_arg, help="Start from a scene placed by this seed, 0 or more (see /reset)")
     args = parser.parse_args()
     first_run = is_first_run()
     session = create_session()
@@ -37,6 +39,8 @@ def main():
     viewer_args = [str(python), str(ROOT / "viewer_workspace.py")]
     if args.show_side_panel:
         viewer_args.append("--show-side-panel")
+    if args.seed is not None:
+        viewer_args += ["--seed", str(args.seed)]
     worker = subprocess.Popen(
         viewer_args,
         stdin=subprocess.PIPE,
@@ -65,9 +69,12 @@ def main():
                 session.app.invalidate()
             color = (
                 "#e06c75"
-                if "stopped:" in text.lower() or "error" in text.lower() or "failed:" in text.lower()
+                if "stopped:" in text.lower()
+                or "error" in text.lower()
+                or "failed:" in text.lower()
+                or "Result: failure" in text
                 else "#98c379"
-                if "Ready." in text
+                if "Ready." in text or "Result: success" in text
                 else "#61afef"
                 if "Dream ·" in text
                 else "#aab2bf"
@@ -153,6 +160,8 @@ def main():
                 f"  /model (choose interactively)  /actions 1–48  /seconds 1–{MAX_SECONDS}\n"
                 "  Shortcut: /model beta; /model <id> runs any other model, such as a fine-tune\n"
                 "  /login (save/replace API key)  /view  /reset  /reset_robot  /collisions  /status  /quit\n"
+                "  /reset <seed> places the objects and containers from a seed; /reset random picks one and says it\n"
+                "  Each trial ends with its result (put tasks are checked) and is logged to trials.jsonl\n"
                 "  Otherwise enter a natural-language robot task. First Ctrl-C stops a run; second Ctrl-C exits."
             )
             continue
@@ -205,9 +214,20 @@ def main():
         if worker.poll() is not None:
             print("  Viewer closed. Restart yam_mujoco.py to reopen it.")
             return
+        if command == "/reset" and arg.strip():
+            seed = arg.strip()
+            # ASCII digits only: "²".isdigit() is True, but int("²") raises, which would end the terminal.
+            if seed != "random" and not (seed.isascii() and seed.isdigit()):
+                print("  Use /reset, /reset <seed> (a whole number) or /reset random.")
+                continue
         message = (
-            {"command": command[1:]}
-            if command in ("/reset", "/reset_robot", "/collisions")
+            {
+                "command": "reset",
+                **({"seed": "random" if arg.strip() == "random" else int(arg)} if arg.strip() else {}),
+            }
+            if command == "/reset"
+            else {"command": command[1:]}
+            if command in ("/reset_robot", "/collisions")
             else {
                 "command": "task",
                 "task": text,

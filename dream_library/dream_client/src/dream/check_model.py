@@ -49,8 +49,9 @@ __all__ = ["CHECKS", "Episode", "Unreadable", "judge", "main", "read_episode", "
 COMMAND = "python -m dream.check_model"
 ## The checks, in the order their lines print.
 CHECKS = ("answers", "start", "direction", "size")
-## The frame each moment sends, width x height, and its JPEG quality.
-FRAME_SIZE, JPEG_QUALITY = (640, 320), 85
+## The frame each moment sends, width x height, and its JPEG quality: 640x360, the smallest head camera frame a steered
+## checkpoint's planner reads well, and what a station sends.
+FRAME_SIZE, JPEG_QUALITY = (640, 360), 85
 ## How far each part's first row may start from what you commanded then: radians, metres, a gripper's own unit.
 START_LIMIT = {"joint": math.radians(15), "xyz": 0.05, "grip": 0.5}
 ## How far you must have moved a part over the chunk for its direction and size to count.
@@ -207,7 +208,7 @@ def _fill(template: str, fields: Mapping[str, Any]) -> str:
 
 
 def _frames(path: pathlib.Path, indices: set[int]) -> dict[int, str]:
-    """The frames at `indices` of one video, each as the check sends it: 640x320 JPEG, base64.
+    """The frames at `indices` of one video, each as the check sends it: 640x360 JPEG, base64.
 
     @throws Unreadable The video does not open or decode (#_video), or ends before the last of `indices`.
     """

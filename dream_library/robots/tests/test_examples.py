@@ -57,5 +57,21 @@ def test_dreamcli_example_replaces_itself_with_the_examples_script(monkeypatch: 
     assert calls == [(sys.executable, [sys.executable, str(CHECKOUT_DIR / YAM_MUJOCO.entry), "--verbose"])]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no exec; the example runs as a child there")
+def test_dreamcli_example_passes_a_scene_seed_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(examples.os, "execv", lambda path, argv: calls.append((path, argv)))
+    assert cli.run(["example", "yam-mujoco", "--seed", "7"], out=io.StringIO()) == 0
+    assert calls == [(sys.executable, [sys.executable, str(CHECKOUT_DIR / YAM_MUJOCO.entry), "--seed", "7"])]
+
+
+@pytest.mark.parametrize("seed", ["-1", "abc", "1.5"])
+def test_dreamcli_example_refuses_a_seed_that_is_not_0_or_more(seed: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.run(["example", "yam-mujoco", "--seed", seed], out=io.StringIO())
+    assert exit_info.value.code == 2
+    assert "0 or more" in capsys.readouterr().err
+
+
 def test_dreamcli_example_self_test_builds_and_steps_the_scene() -> None:
     assert cli.run(["example", "yam-mujoco", "--self-test"], out=io.StringIO()) == 0

@@ -3,6 +3,7 @@
 import argparse
 import json
 import queue
+import random
 import sys
 import threading
 import time
@@ -12,13 +13,14 @@ import mujoco.viewer
 import numpy as np
 from camera_panel import CameraPanel
 from dream_control import main as run_task
-from yam_env import YamEnv, aim_viewer, home_path
+from yam_env import YamEnv, aim_viewer, home_path, seed_arg
 
 
 def main():
     """Run this module entry point."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--show-side-panel", action="store_true")
+    parser.add_argument("--seed", type=seed_arg, help="Start from the scene this seed places (0 or more)")
     args = parser.parse_args()
     commands = queue.Queue()
     task_tokens = []
@@ -50,6 +52,9 @@ def main():
 
     threading.Thread(target=read_commands, daemon=True).start()
     env = YamEnv()
+    if args.seed is not None:
+        env.reset(seed=args.seed)
+        print(f"  Scene from seed {args.seed}.", flush=True)
     from collision_view import CollisionView
 
     collisions = CollisionView(env)
@@ -73,8 +78,13 @@ def main():
                 if message.get("command") == "collisions":
                     collisions.toggle()
                 if message.get("command") == "reset":
-                    env.reset()
-                    print("  Scene reset.", flush=True)
+                    # A seed places the objects and containers anew; "random" draws a seed and says it, so the
+                    # same scene can be had again; none is the fixed scene.
+                    seed = message.get("seed")
+                    if seed == "random":
+                        seed = random.randrange(1_000_000)
+                    env.reset(seed=seed)
+                    print("  Scene reset." if seed is None else f"  Scene reset from seed {seed}.", flush=True)
                 if message.get("command") == "reset_robot":
                     # Drive the arms home through the position servos; the objects stay where they are.
                     for left, right in home_path(env.state()):

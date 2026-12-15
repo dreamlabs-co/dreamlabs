@@ -195,3 +195,17 @@ def test_a_recording_in_another_layout_is_named_before_it_is_read(
         check_model.read_episode(session, 0, EMBODIMENT["video"])
     with pytest.raises(check_model.Unreadable, match="lists no episode 1 with its tasks; give one with --episode"):
         check_model.readable(write_session(tmp_path / "other", 1.0)[0], 1)
+
+
+def test_frames_are_sent_at_640x360(tmp_path: pathlib.Path) -> None:
+    """Each moment's frame goes out at 640x360, the smallest head frame a steered checkpoint's planner takes."""
+    import base64
+
+    import cv2
+
+    session, _, _ = write_session(tmp_path / "session", 1.0)
+    video = session / "videos" / "chunk-000" / "observation.images.overhead" / "episode_000000.mp4"
+    frames = check_model._frames(video, {0, 90})
+    for jpeg in frames.values():
+        image = cv2.imdecode(np.frombuffer(base64.b64decode(jpeg), np.uint8), cv2.IMREAD_COLOR)
+        assert image.shape[:2] == (360, 640)

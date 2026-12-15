@@ -80,6 +80,7 @@ from typing import Any
 
 import yaml
 from shared.contracts import live as wire
+from shared.contracts import station
 
 from robots import errors, followers, gripper_force, makers_hold, metal_gripper, so101, user_class
 
@@ -130,6 +131,9 @@ APP_KEYS = frozenset(
 ## Where the loop traces each run when the config does not name a trace (`trace_path`); `dreamcli robot report`
 ## reads it.
 DEFAULT_TRACE_PATH = "~/.dreamlabs/last-run.csv"
+## The smallest `policy_image_size` the station file takes while `station.POLICY_IMAGE_MIN` is on, `(width, height)`:
+## the head camera size a steered model's System 2 planner needs, and the default (`AppConfig.policy_image_size`).
+POLICY_IMAGE_MIN_SIZE: tuple[int, int] = (640, 360)
 
 ## Keys of the optional `rollouts` mapping.
 _ROLLOUTS_KEYS = frozenset({"enabled", "dir", "robot_name"})
@@ -798,7 +802,9 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
         if "trace_path" in raw
         else os.path.expanduser(DEFAULT_TRACE_PATH),
         inference_log_path=_read_optional_path(raw, "inference_log_path"),
-        policy_image_size=_read_image_size(raw, "policy_image_size", default=AppConfig.policy_image_size),
+        policy_image_size=_check_policy_image_size(
+            _read_image_size(raw, "policy_image_size", default=AppConfig.policy_image_size)
+        ),
         obs_window=_read_int(raw, "obs_window", "", minimum=1, default=AppConfig.obs_window),
         obs_fps=_read_positive_float(raw, "obs_fps", "", default=AppConfig.obs_fps),
         command_hz=_read_positive_float(raw, "command_hz", "", default=AppConfig.command_hz),
@@ -1400,6 +1406,24 @@ def _read_capture_source(
             f"config key '{path}.serial' must be a non-empty str (quote it), got {_describe(serial)}"
         )
     return device, serial, None
+
+
+def _check_policy_image_size(size: tuple[int, int]) -> tuple[int, int]:
+    """Refuses a `policy_image_size` below #POLICY_IMAGE_MIN_SIZE while `station.POLICY_IMAGE_MIN` is on.
+
+    @param size `(width, height)` as read (_read_image_size()).
+    @return `size` unchanged.
+    @throws ConfigError The flag is on and `size` is narrower or shorter than #POLICY_IMAGE_MIN_SIZE.
+    """
+    min_width, min_height = POLICY_IMAGE_MIN_SIZE
+    if station.POLICY_IMAGE_MIN and (size[0] < min_width or size[1] < min_height):
+        raise errors.ConfigError(
+            f"config key 'policy_image_size' is {size[0]}x{size[1]}, smaller than {min_width}x{min_height}: a "
+            "steered model's planner reads the head camera at this size and misreads colours below it, and the API "
+            f"can refuse it; set policy_image_size: {min_width}x{min_height} (the model shrinks every frame itself, "
+            "so it sees no difference)"
+        )
+    return size
 
 
 def _read_image_size(section: dict[str, Any], key: str, default: tuple[int, int]) -> tuple[int, int]:
