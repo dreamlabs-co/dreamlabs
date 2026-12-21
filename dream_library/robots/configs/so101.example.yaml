@@ -20,7 +20,8 @@ embodiment: REPLACE_USERNAME/REPLACE_EMBODIMENT
 # can_channel: the arm's serial port by id, /dev/serial/by-id/... (`ls -l /dev/serial/by-id/`). A /dev/ttyACM name
 #   changes when a cable is replugged, so it is refused: the two arms could swap.
 # calibration: the arm's LeRobot calibration file, what `lerobot-calibrate` wrote for it (by default under
-#   ~/.cache/huggingface/lerobot/calibration/robots/so101_follower/). Calibrate with the arm in LeRobot's middle pose:
+#   ~/.cache/huggingface/lerobot/calibration/robots/so_follower/, or so101_follower/ with older LeRobot and the wizard's own).
+#   Calibrate with the arm in LeRobot's middle pose:
 #   that pose is the joints' zero here, as it was in the data the model learned from. An arm whose servos hold
 #   another calibration than its file (the other arm's file, or a recalibration since) refuses to start. A relative
 #   path is read from this file's directory. The gripper's closed and open ends are the file's gripper range.
@@ -33,12 +34,12 @@ embodiment: REPLACE_USERNAME/REPLACE_EMBODIMENT
 # opened, at 20 deg/s with the gripper open, and only then switches its servos off.
 follower_l:
   can_channel: /dev/serial/by-id/usb-1a86_USB_Single_Serial_REPLACE-if00
-  calibration: ~/.cache/huggingface/lerobot/calibration/robots/so101_follower/left.json
+  calibration: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/left.json
   home: [REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, 0.0]
 
 follower_r:
   can_channel: /dev/serial/by-id/usb-1a86_USB_Single_Serial_REPLACE-if00
-  calibration: ~/.cache/huggingface/lerobot/calibration/robots/so101_follower/right.json
+  calibration: ~/.cache/huggingface/lerobot/calibration/robots/so_follower/right.json
   home: [REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, REPLACE_RAD, 0.0]
 
 # --- Cameras ----------------------------------------------------------------------------------

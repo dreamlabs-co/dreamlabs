@@ -320,7 +320,7 @@ Every launch of an eef run on an arm file checks its record (`robots.run.check_t
 `python -m robots.run`, and `robots.station` at its start and each Start): `calibrated` runs; `skipped` runs with one
 warning line; a file with no record, written by hand, is refused with a line naming `dreamcli tcp`, unless the run
 passes `--skip-tcp-calibration` (`dreamcli robot up` hands it to the station), which warns the same way. The flag is
-in no `--help`: only that refusal and the customer page *Set it up yourself* name it, as not advised.
+in no `--help`: only that refusal and the customer page *Measure the tool center point* name it, as not advised.
 
 ### `dreamcli tcp`: the tool point tool alone
 
@@ -333,7 +333,7 @@ it opens no arm or camera and needs no key. Set tool center point writes `arms/<
 byte for byte what this step writes for the same inputs, and the page and the terminal print the path for
 `custom.ik`. It listens on 8094, beside the wizard's 8092 and the run view's 8093, takes `--host`, `--port` and
 `--no-browser`, prints the private address as `dreamcli setup` does, and ends on Ctrl-C. The customer docs name it on
-*Set it up yourself* only.
+*Set it up yourself*, *Your own control loop* and *Measure the tool center point*.
 
 ### A new embodiment, from the operator's own steps
 
@@ -432,7 +432,7 @@ side's sweep on its own.
 - The pick lists the account's embodiments (`dream.DreamClient().get_embodiments()`, by name with their cameras) for
   the one the fine-tune was trained on (its `video` roles are the camera roles), or a new one (*A new embodiment*
   above), and lists the calibration files `lerobot-calibrate` wrote on this box
-  (`~/.cache/huggingface/lerobot/calibration/robots/so101_follower/*.json`), plus the existing file's, each with when
+  (`~/.cache/huggingface/lerobot/calibration/robots/so_follower/*.json`, and `so101_follower/*.json`, older LeRobot's and the wizard's own), plus the existing file's, each with when
   it last changed; none is ticked at first, and the operator ticks the files of their arms.
 - Each arm's servos are read once, before it opens, for the calibration they hold in their EEPROM (homing offset and
   range per servo), and the ticked file that holds the same is the arm's, saved as its `calibration`. Files that agree

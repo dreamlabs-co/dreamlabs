@@ -779,9 +779,12 @@ def test_refill_error_stands_while_the_pool_warms_and_clears_when_a_chunk_lands(
 
     asyncio.run(scenario())
 
-    # The station's error text, which the robot page shows: the plain line, then the refusal as the gateway gave it.
+    # The station's error text, which the robot page shows: the plain line, then why and the code, labelled.
     refused = "DreamAPI refused the inference request: DA-2000 NO_CAPACITY (pool_warming)"
-    assert seen == [f"{dream.errors.line_for('pool_warming', WARMING_RETRY_S)}\n{refused}"] * 6 + [None, None]
+    line = dream.errors.line_for("pool_warming", WARMING_RETRY_S).replace(
+        "Discord", f"Discord ({dream.errors.DISCORD_URL})"
+    )
+    assert seen == [f"{line}\nWhy:  {refused}\nCode: DA-2000 pool_warming"] * 6 + [None, None]
 
 
 def test_a_dreamapi_that_never_answers_stops_the_loop_after_first_chunk_timeout_s(
@@ -1030,8 +1033,18 @@ NOT_RETRYABLE = [
 ]
 
 
+def assert_run_note(text: str, error: BaseException, words: str) -> None:
+    """`text` is the error's own lines, said once, with a `Run:` line holding `words` just above its `Code:` line."""
+    *lines, code = str(error).split("\n")
+    assert code.startswith("Code: ")
+    *above, run, last = text.split("\n")
+    assert above == lines and last == code, text
+    assert run.startswith("Run:  ") and words in run, run
+    assert text.count(lines[0]) == 1
+
+
 @pytest.mark.parametrize("refusal", NOT_RETRYABLE, ids=lambda refusal: refusal.reason)
-def test_a_refusal_the_contract_marks_not_retryable_ends_the_run_at_once_with_dreamapis_words(
+def test_a_refusal_the_contract_marks_not_retryable_ends_the_run_at_once_with_a_short_run_line(
     build: Callable[..., conftest.LoopHarness], caplog: pytest.LogCaptureFixture, refusal: dream.DreamServerError
 ) -> None:
     harness = build(action_horizon=4)
@@ -1040,13 +1053,16 @@ def test_a_refusal_the_contract_marks_not_retryable_ends_the_run_at_once_with_dr
         async with harness.loop:
             await harness.loop.step(0.0)
             harness.client.raise_once = refusal
-            with pytest.raises(errors.ControlLoopError, match="not retryable, so the run stops") as info:
+            with pytest.raises(errors.ControlLoopError, match="would get the same answer") as info:
                 for step in range(1, 12):
                     await harness.loop.step(step * 0.1)
             assert info.value.reason == refusal.reason
-            assert str(refusal) in str(info.value)
-            words = next(text for known, text in envelope.REASON_HELP.items() if known == refusal.reason)
-            assert str(info.value).endswith(f"so the run stops. {words.meaning} {words.action}")
+            # The error's own Why and Fix lines say what happened; the Run line does not say it again (DreamAPI's
+            # help for `max_serves` cut its Why line to three letters under the Live View's bound).
+            words = "the run stopped, since asking again right away would get the same answer"
+            assert_run_note(str(info.value), refusal, words)
+            help_ = next(text for known, text in envelope.REASON_HELP.items() if known == refusal.reason)
+            assert help_.meaning not in str(info.value)
 
     with caplog.at_level(logging.WARNING, logger="robots.control"):
         asyncio.run(scenario())
@@ -1066,12 +1082,12 @@ def test_a_wrong_shape_action_is_held_and_ends_the_run_under_its_code(
         async with harness.loop:
             await harness.loop.step(0.0)
             harness.client.raise_once = refusal
-            with pytest.raises(errors.ControlLoopError, match="the last get_action failed") as info:
+            with pytest.raises(errors.ControlLoopError, match="more than max_stall_ticks=") as info:
                 for step in range(1, 12):
                     await harness.loop.step(step * 0.1)
             assert info.value.reason == code
             assert errors.error_code(info.value) == code
-            assert str(refusal) in str(info.value)
+            assert_run_note(str(info.value), refusal, "more than max_stall_ticks=")
 
     with caplog.at_level(logging.WARNING, logger="robots.control"):
         asyncio.run(scenario())
@@ -2636,7 +2652,7 @@ def test_a_gateway_nothing_answers_at_is_asked_once_a_second_and_ends_the_run_at
             with pytest.raises(errors.ControlLoopError, match="first_chunk_timeout_s=12 s") as raised:
                 for tick in range(200):
                     await harness.loop.step(tick * 0.1)
-            assert str(CONNECTION_REFUSED) in str(raised.value)
+            assert_run_note(str(raised.value), CONNECTION_REFUSED, "first_chunk_timeout_s=12 s")
 
     with caplog.at_level(logging.WARNING, logger="robots.control"):
         asyncio.run(scenario())
@@ -2711,6 +2727,8 @@ def test_a_serve_fault_that_repeats_word_for_word_ends_the_run_with_dreamapis_me
                 await harness.loop.step(float(control.SERVE_FAULT_REPEATS - 1))
             assert "observation is missing ['video.overhead']" in str(raised.value)
             assert errors.error_code(raised.value) == "error"
+            # The error's own lines first, said once; the stop's words on the Run line above Code.
+            assert_run_note(str(raised.value), MISSING_CAMERA, "times in a row with the same error")
 
     asyncio.run(scenario())
 
@@ -2818,3 +2836,13 @@ def test_an_arm_alarm_stops_the_loop_with_a_safety_stop_and_both_arms_hold(
     for robot in robots.values():
         assert robot.gravity_comp_calls == 0
         assert len(robot.commands) == 2
+
+
+def test_a_text_without_a_code_line_gets_no_run_note() -> None:
+    """An error with no labelled lines (an older client's, or not a `dream` error) is left for the caller to word."""
+    assert errors.with_run_note("inference request failed", "the run stopped") is None
+    assert errors.with_run_note("line\nCode: DA-2000 pool_full\nmore", "the run stopped") is None
+    assert (
+        errors.with_run_note("line\nWhy:  w\nCode: DA-2000 pool_full", "the run stopped")
+        == "line\nWhy:  w\nRun:  the run stopped\nCode: DA-2000 pool_full"
+    )

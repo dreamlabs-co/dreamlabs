@@ -151,10 +151,29 @@ def _resolve(env: Mapping[str, str] | None) -> tuple[pathlib.Path, dict[str, tup
     return path, values
 
 
-# How every refused key's message ends: a key made on one site is refused by the others, and the key never says so.
-KEY_PER_SITE = (
-    "keys work only on the site that made them (dev, staging and production are separate), so this key may be from "
-    "another site, mistyped or revoked"
+# How a key the site does not know (`unknown_key`) ends: a key made on one site is refused by the others, and the key
+# never says so. Also the ending of a refusal whose reason is none of #KEY_FIXES.
+KEY_PER_SITE = "keys work only on the site that made them, so this key may be from another site, mistyped or revoked"
+
+# How a refusal that sent no key (`missing`) ends.
+NO_KEY = "no API key was sent; pass `api_key`, or set DREAM_API_KEY in the environment or in ~/.dreamlabs/credentials"
+
+# How a switched-off key (`disabled`) ends: the key was revoked, or the account was suspended.
+KEY_DISABLED = (
+    "this key was revoked, or the account is suspended; make a new key on the platform's API Keys page, or email "
+    "support@dreamlabs.co about the account"
+)
+
+# How a key refused a model (`not_entitled`) ends: the key is fine and on the right site; the account may not run it.
+NOT_ENTITLED = (
+    "the key is fine, but this account may not run this model; pick one the Models page or DreamClient().get_models() "
+    "lists, or ask support@dreamlabs.co for access"
+)
+
+# How a request from a country not yet served (`region_not_supported`) ends: the key is fine; the place is not.
+REGION_NOT_SUPPORTED = (
+    "the key is fine, but requests aren't served from this country yet; run from a country named above, or email "
+    "support@dreamlabs.co"
 )
 
 # How a key refused `over_cap` ends instead: the key is fine and on the right site; the account's monthly budget cap
@@ -171,6 +190,21 @@ NO_CREDITS = (
     "the account's prepaid credits have run out, so its API keys are paused; add credits, or turn on auto-reload, on "
     "the platform's Billing page, and the keys work again within about two minutes"
 )
+
+# The ending of a refused key by its reason; a reason not here ends with #KEY_PER_SITE. The site a call went to is
+# named after the endings that are about the key (#NAMES_SITE), not after those about the account or the model.
+KEY_FIXES = {
+    "missing": NO_KEY,
+    "unknown_key": KEY_PER_SITE,
+    "disabled": KEY_DISABLED,
+    "over_cap": OVER_CAP,
+    "no_credits": NO_CREDITS,
+    "not_entitled": NOT_ENTITLED,
+    "region_not_supported": REGION_NOT_SUPPORTED,
+}
+
+# The reasons whose ending is about the key or where it was sent, so the refusal also names the site it went to.
+NAMES_SITE = frozenset({"missing", "unknown_key", "disabled"})
 
 
 def describe_url(url: str, env: Mapping[str, str] | None = None) -> str:

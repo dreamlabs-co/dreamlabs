@@ -670,6 +670,20 @@ def test_the_dreamapi_error_the_loop_retries_and_the_one_that_ended_the_run_reac
     assert parts.relay.connections == 1, "the relay never refused a status"
 
 
+def test_a_long_error_keeps_its_first_line_its_run_line_and_its_code_line() -> None:
+    """A labelled error past the bound is cut in its middle lines (`Why:`, `Fix:`), never in its last two."""
+    first = "This key has been switched off. Make a new one and you're back to building."
+    run = "Run:  the key was switched off, so the run stopped and the arms went home"
+    long = f"{first}\nWhy:  refused\nFix:  {'f' * 600}\n{run}\nCode: DA-1000 disabled"
+    cut = live._fit_error(long)
+    assert len(cut) == live._STATUS_ERROR_MAX_CHARS
+    assert cut.startswith(f"{first}\nWhy:  refused\nFix:  fff")
+    assert cut.endswith(f"…\n{run}\nCode: DA-1000 disabled")
+    # Without the labelled lines, or within the bound, the text is cut at the end or kept as it is.
+    assert live._fit_error("x" * 600) == "x" * live._STATUS_ERROR_MAX_CHARS
+    assert live._fit_error(f"{first}\nCode: DA-1000 disabled") == f"{first}\nCode: DA-1000 disabled"
+
+
 def test_frames_are_not_encoded_while_the_station_is_not_running(rig: Callable[..., Rig]) -> None:
     """A watched camera with no frame yet (a robot whose cameras are not open) makes no unit; once a run starts with
     frames, the camera streams from its first frame."""

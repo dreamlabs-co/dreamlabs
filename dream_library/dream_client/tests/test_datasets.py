@@ -542,7 +542,7 @@ def test_a_missing_dependency_is_the_pypi_install_whatever_the_platform(
     monkeypatch.setattr(builtins, "__import__", without_validation)
     with pytest.raises(DreamConfigError) as raised:
         datasets.validate_dataset(dataset_dir, YAM_CONFIG)
-    assert str(raised.value).endswith("; install the library: pip install --upgrade dreamlabs")
+    assert datasets.message_of(raised.value).endswith("; install the library: pip install --upgrade dreamlabs")
 
 
 def test_a_temporary_directory_the_zip_cannot_be_made_in_is_an_upload_error_and_registers_nothing(
@@ -553,7 +553,7 @@ def test_a_temporary_directory_the_zip_cannot_be_made_in_is_an_upload_error_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
-    with pytest.raises(DreamUploadError, match="(?m)^cannot write the dataset zip: ") as refused:
+    with pytest.raises(DreamUploadError, match="(?m)^Why:  cannot write the dataset zip: ") as refused:
         _upload_to(service, dataset_dir)
     assert isinstance(refused.value.__cause__, OSError)
     assert service.registered == [] and service.datasets == {} and not transfer.zips
@@ -617,7 +617,7 @@ def test_a_transfer_that_fails_reports_the_failure_and_raises_it_and_the_name_is
     service: FakeDataService, transfer: Transfer, dataset_dir: pathlib.Path
 ) -> None:
     transfer.fault = OSError("connection reset by peer\n  while sending part 3")
-    with pytest.raises(DreamUploadError, match="(?m)^connection reset by peer while sending part 3$"):
+    with pytest.raises(DreamUploadError, match="(?m)^Why:  connection reset by peer while sending part 3$"):
         _upload_to(service, dataset_dir)
     (dataset_id,) = service.datasets
     row = service.datasets[dataset_id]
@@ -637,7 +637,7 @@ def test_a_completion_the_service_refuses_reports_the_failure_with_the_services_
     service: FakeDataService, transfer: Transfer, dataset_dir: pathlib.Path
 ) -> None:
     transfer.short = 10
-    with pytest.raises(DreamUploadError, match=r"(?m)^the object is \d+ bytes, \d+ were declared$") as refused:
+    with pytest.raises(DreamUploadError, match=r"(?m)^Why:  the object is \d+ bytes, \d+ were declared$") as refused:
         _upload_to(service, dataset_dir)
     (row,) = service.datasets.values()
     assert (row["status"], row["error"]) == ("failed", message_of(refused.value))

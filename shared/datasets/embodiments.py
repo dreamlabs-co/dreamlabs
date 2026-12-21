@@ -202,6 +202,10 @@ ROTATION_FORMATS: dict[str, int] = {
     "matrix_cols": 9,
 }
 
+## Why a recorded pose part is recorded, not trained, when the gripper poses are computed from the joints through the
+## URDF instead (_plan() with `poses_from_urdf`).
+DERIVED_LINE: str = "the gripper poses train computed from the joints through the URDF"
+
 ## Where a position part's point is: the grasp point between the fingers, or the flange the gripper is bolted to.
 ## Only the grasp point trains (#EEF_PARTS); a flange position is recorded, not trained, until a conversion is built.
 POSITION_POINTS: tuple[str, ...] = ("grasp", "flange")
@@ -301,11 +305,17 @@ class Urdf:
 @dataclasses.dataclass(frozen=True)
 class Slot:
     """One part of a vector training reads: its name there, the customer's part it reads, and its width there (a
-    rotation's is 6, whatever its format)."""
+    rotation's is 6, whatever its format).
+
+    A derived slot (`derived` True) is a gripper pose the body does not record: `<side>_eef_xyz` or `<side>_eef_rot6`
+    computed from that arm's joint values in the same vector (`part`, the arm's part) through the body's URDF
+    (`shared.datasets.kinematics`), which a plan has only when parse() was asked for it (#Plan).
+    """
 
     name: str
     part: str
     width: int
+    derived: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -315,7 +325,9 @@ class Plan:
     Attributes:
     - use_eef: Whether the gripper poses train (the job's `use_eef`, which the body decides).
     - state: The training `observation.state`. Under `use_eef` a gripper is read twice, as the joint
-      `<side>_gripper` and the opening `<side>_grip`, as YAM's EEF data has both.
+      `<side>_gripper` and the opening `<side>_grip`, as YAM's EEF data has both. With the poses computed from the
+      URDF (parse()'s `poses_from_urdf`), each arm's `<side>_eef_xyz` and `<side>_eef_rot6` follow its `<side>_arm`
+      as derived slots (#Slot), here and in `action`.
     - action: The training `action`.
     - recorded: `<vector>.<part>` of each part training leaves out (a pose part that cannot train, or one marked
       `not_trained`), to the line saying why.
@@ -379,13 +391,16 @@ class Embodiment:
         return max(end for _, end in self.action.values())
 
 
-def parse(config: object) -> Embodiment:
+def parse(config: object, poses_from_urdf: bool = False) -> Embodiment:
     """The #Embodiment a config describes, or the one line saying why it describes none.
 
     A retired key (#RETIRED_KEYS) is ignored here, so a body stored with one still reads; check_registration() is
     where it is refused.
 
     @param config The config as JSON gave it (a dict, though anything is refused with a line rather than a crash).
+    @param poses_from_urdf Whether a body with a URDF and joint actions trains its gripper poses computed from the
+        joints (_derived()); False, the default, keeps them recorded and not trained, as every caller had it before.
+        The plan is what processing writes and serving reads, so every reader of one body passes the same value.
     @return The #Embodiment.
     @throws EmbodimentInvalidError When the config is not an object of #CONFIG_KEYS and #OPTIONAL_KEYS (the unknown
         key is named); a part name or a role does not match #NAME_RE; a span is not two ints with `0 <= start < end`;
@@ -431,7 +446,7 @@ def parse(config: object) -> Embodiment:
         head_camera=_head_camera(config.get("head_camera"), video),
         parts=parts,
         urdf=urdf,
-        plan=_plan(spans, parts, urdf) if parts is not None else None,
+        plan=_plan(spans, parts, urdf, poses_from_urdf) if parts is not None else None,
     )
     for what in ("state", "action"):
         if trains(body, what) > MAX_DIMS:
@@ -866,6 +881,30 @@ def _rest(answers: dict[str, dict[str, Answer]], urdf: Urdf | None) -> str | Non
     return None
 
 
+def _derived(answers: dict[str, dict[str, Answer]], urdf: Urdf | None) -> str | None:
+    """None when the gripper poses can be computed from the joints through the URDF; else the line saying why not.
+
+    They can when the body has a URDF and, in both `state` and `action`, each arm's joints (kind `arm`) and its
+    gripper, on both a left and a right arm: the poses come from the joints, and the base model's gripper poses are
+    two-armed with an opening beside each.
+    """
+    if urdf is None or not any(answer.kind == "arm" for answer in answers["action"].values()):
+        return "the poses are computed from the joints only with a URDF and joint actions"
+    missing = [
+        f"{vector} {side} {kind}"
+        for vector in ("state", "action")
+        for side in ("left", "right")
+        for kind in ("arm", "gripper")
+        if not any(answer.kind == kind and answer.side == side for answer in answers[vector].values())
+    ]
+    if missing:
+        return (
+            "the poses computed from the joints train with both arms' joints and gripper in state and action; "
+            f"no {missing[0]}"
+        )
+    return None
+
+
 def _off_convention(answers: dict[str, dict[str, Answer]]) -> str | None:
     """None when every position gives the grasp point in its arm's own base frame, the one the base model reads."""
     for vector in ("state", "action"):
@@ -895,13 +934,19 @@ def _names(vector: str, part: str, answer: Answer, width: int, use_eef: bool) ->
 
 
 def _plan(
-    spans: dict[str, dict[str, tuple[int, int]]], answers: dict[str, dict[str, Answer]], urdf: Urdf | None
+    spans: dict[str, dict[str, tuple[int, int]]],
+    answers: dict[str, dict[str, Answer]],
+    urdf: Urdf | None,
+    poses_from_urdf: bool = False,
 ) -> Plan:
     """What training reads of a body with `parts`, or the line saying why it cannot train.
 
     Each pose part gives its convention when _rest() finds no reason the gripper poses cannot train (it may give it
     always), and they train when its positions are also the grasp point in each arm's own base frame
-    (_off_convention()); otherwise they are recorded, not trained, as is every part marked `not_trained`. Refused: a
+    (_off_convention()); otherwise they are recorded, not trained, as is every part marked `not_trained`. With
+    `poses_from_urdf` and a body whose poses _derived() can compute, the gripper poses train computed from the joints
+    instead: each arm part is followed by its derived `<side>_eef_xyz` and `<side>_eef_rot6` (#Slot), and every pose
+    part the body records is recorded, not trained, since the computed ones stand in for it. Refused: a
     one-arm part beside a left or right one, two parts training under one name, an action arm whose state lacks that
     arm at its width (dream trains arm targets relative to it), a delta action part whose state lacks the part it is
     added to at its width, an action that drives no arm.
@@ -912,7 +957,8 @@ def _plan(
             "parts: one part is on a single arm and another on the left or right; a one-arm robot's parts are all "
             "single, a two-arm robot's left or right."
         )
-    shape = _rest(answers, urdf)
+    derive = poses_from_urdf and _derived(answers, urdf) is None
+    shape = _rest(answers, urdf) if not derive else DERIVED_LINE
     why = shape if shape is not None else _off_convention(answers)
     slots: dict[str, list[Slot]] = {"state": [], "action": []}
     recorded: dict[str, str] = {}
@@ -921,6 +967,9 @@ def _plan(
             answer = answers[vector][part]
             if answer.kind == "not_trained":
                 recorded[f"{vector}.{part}"] = "marked not trained"
+                continue
+            if answer.kind in ("position", "rotation") and derive:
+                recorded[f"{vector}.{part}"] = DERIVED_LINE
                 continue
             if answer.kind in ("position", "rotation"):
                 convention = ANSWER_KEYS[answer.kind][1]
@@ -933,13 +982,20 @@ def _plan(
                 if why is not None:
                     recorded[f"{vector}.{part}"] = why
                     continue
-            for name, width in _names(vector, part, answer, end - start, why is None):
+            names = [
+                (name, width, False)
+                for name, width in _names(vector, part, answer, end - start, why is None or derive)
+            ]
+            if derive and answer.kind == "arm":
+                # _derived() requires both arms, so a derived arm has a side of its own, never `single`.
+                names += [(f"{answer.side}_eef_xyz", 3, True), (f"{answer.side}_eef_rot6", 6, True)]
+            for name, width, derived in names:
                 taken = next((slot.part for slot in out if slot.name == name), None)
                 if taken is not None:
                     raise EmbodimentInvalidError(
                         f"parts.{vector}: {taken} and {part} both train as {name}; an arm has one part of each kind."
                     )
-                out.append(Slot(name=name, part=part, width=width))
+                out.append(Slot(name=name, part=part, width=width, derived=derived))
     arms = {f"{side}_arm" for side in ("left", "right")}
     state = {slot.name: slot.width for slot in slots["state"]}
     for slot in slots["action"]:
@@ -953,11 +1009,13 @@ def _plan(
                 f"parts.action.{slot.part}: its values are deltas, which become targets by adding the state part "
                 f"that trains as {slot.name}, so the state needs that part {slot.width} wide."
             )
-    if why is not None and not any(slot.name in arms for slot in slots["action"]):
+    if why is not None and not derive and not any(slot.name in arms for slot in slots["action"]):
         raise EmbodimentInvalidError(
             "parts.action: no part drives an arm; training needs the arms' joint targets, or both arms' gripper poses."
         )
-    return Plan(use_eef=why is None, state=tuple(slots["state"]), action=tuple(slots["action"]), recorded=recorded)
+    return Plan(
+        use_eef=why is None or derive, state=tuple(slots["state"]), action=tuple(slots["action"]), recorded=recorded
+    )
 
 
 def _is_number(value: Any) -> bool:

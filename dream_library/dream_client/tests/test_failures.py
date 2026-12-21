@@ -113,7 +113,9 @@ def test_f05_connection_refused(
 
     monkeypatch.setenv("DREAM_GATEWAY_URL", f"http://127.0.0.1:{blackhole_port}")
     with dream._open_policy({"checkpoint": CHECKPOINT, "timeout_ms": 5000}) as client:
-        with pytest.raises(DreamProtocolError, match="or DREAM_GATEWAY_URL in the environment$"):
+        with pytest.raises(
+            DreamProtocolError, match="or DREAM_GATEWAY_URL in the environment\nCode: DreamProtocolError$"
+        ):
             client.get_action(observation)
 
 
@@ -184,13 +186,18 @@ def test_f08_late_reply_is_never_delivered_to_a_later_call(
     assert action["marker"] == "fast"
 
 
-def test_f09_truncated_reply(server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]) -> None:
-    """F-9: a reply cut mid-JSON is DreamProtocolError, not a partially decoded action."""
-    server.reply_override = (200, b'{"session_id": "s", "status": {"code": "DA-0000"}, "actions": {"q_r_chunk": [[0')
-    with pytest.raises(DreamProtocolError):
-        client.get_action(observation)
+def test_f09_truncated_reply(server: FakeDreamAPI, config: dict[str, Any], observation: dict[str, Any]) -> None:
+    """F-9: a reply cut mid-JSON is DreamProtocolError, not a partially decoded action.
 
-    assert client.get_action(observation)["q_r_chunk"]
+    The client takes the fixture config's timeout, not this module's short one: nothing here is about
+    timing, and on a busy runner the cut reply can take longer than `TIMEOUT_MS` to arrive.
+    """
+    server.reply_override = (200, b'{"session_id": "s", "status": {"code": "DA-0000"}, "actions": {"q_r_chunk": [[0')
+    with dream._open_policy(config) as client:
+        with pytest.raises(DreamProtocolError):
+            client.get_action(observation)
+
+        assert client.get_action(observation)["q_r_chunk"]
 
 
 def test_f10_lost_session_is_reported_once_and_adopted(
@@ -305,8 +312,8 @@ def test_f16_bad_request_carries_the_envelope_as_a_config_error(
 
     assert isinstance(info.value, DreamBadRequest) and isinstance(info.value, DreamServerError)
     assert (info.value.code, info.value.reason, info.value.retryable) == ("DA-4000", "unknown_checkpoint", False)
-    assert "dreamlabs/dream-2" in str(info.value) and "BAD_REQUEST" in str(info.value)
-    assert str(info.value).endswith(
+    assert "dreamlabs/dream-2" in info.value.message and "BAD_REQUEST" in info.value.message
+    assert info.value.message.endswith(
         f"; checkpoint {CHECKPOINT!r} is not a model your key may run: use an id from the Models page or "
         "DreamClient().get_models() (GET /v1/models)"
     )

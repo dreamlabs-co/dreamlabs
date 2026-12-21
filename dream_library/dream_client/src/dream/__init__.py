@@ -187,6 +187,11 @@ def _open_policy(config: dict[str, Any] | None = None, api_key: str | None = Non
       `joint`, whose answer would be another robot's joints, for safety. The kinematics are the same that computed the
       poses the model trained on, so every pose is in the training frame. Needs the library from the platform on
       Python 3.11 or newer; opening then takes a few seconds, compiling the solver once. Never sent.
+    - `urdf` (str or path, optional): the path of the robot's URDF file, for a fine-tune of a robot registered with
+      `parts` and `urdf` whose model trained on the gripper poses computed from its joints through that file. The
+      client checks the file against the SHA-256 the embodiment config names, and adds each arm's tool pose to every
+      observation from `state.<side>_arm`, as the dataset's were computed; send the arm's own parts only. A model
+      that did not train such poses answers without them, and the reply is refused. Needs `embodiment`. Never sent.
     - `robot` (str, optional): the robot the model runs on, as a model trained on YAM arms reads it: `"yam"` (a YAM,
       the arm it was trained on) or `"other_embodiment"` (any other arm), sent on every request as the observation's
       `embodiment` (never put it in your observation yourself). On `"other_embodiment"` the serve may ignore the
@@ -225,6 +230,7 @@ def _open_policy(config: dict[str, Any] | None = None, api_key: str | None = Non
     kinematics = remainder.pop("kinematics", None)
     _validate_kinematics(kinematics)
     ik = remainder.pop("ik", None)
+    urdf = _read_urdf(remainder.pop("urdf", None))
     credentials = _credentials.load()
     settings = {**_CONNECTION_DEFAULTS, **_credentials.gateway_parts(credentials.gateway_url), **conn}
     key = credentials.api_key if api_key is None else api_key
@@ -244,6 +250,7 @@ def _open_policy(config: dict[str, Any] | None = None, api_key: str | None = Non
         kinematics=kinematics,
         ik=ik,
         model=model,
+        urdf=urdf,
         **pace,
     )
 
@@ -292,6 +299,25 @@ def _validate_pacing(pace: dict[str, Any]) -> None:
         value = pace.get(key)
         if key in pace and not (isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0):
             raise DreamConfigError(f"config key '{key}' must be a positive number, got {value!r}")
+
+
+def _read_urdf(urdf: Any) -> bytes | None:
+    """The bytes of the URDF file the `urdf` key names.
+
+    @param urdf The value supplied, or None when the key is absent.
+    @return The file's bytes, or None.
+    @throws DreamConfigError The value is not a path, or the file cannot be read.
+    """
+    if urdf is None:
+        return None
+    if not isinstance(urdf, (str, pathlib.PurePath)):
+        raise DreamConfigError(f"config key 'urdf' must be the path of the robot's URDF file, got {urdf!r}")
+    try:
+        return pathlib.Path(urdf).read_bytes()
+    except OSError as error:
+        raise DreamConfigError(
+            f"config key 'urdf' names {str(urdf)!r}, which cannot be read: {error.strerror}"
+        ) from None
 
 
 def _validate_kinematics(kinematics: Any) -> None:

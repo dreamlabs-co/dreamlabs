@@ -95,6 +95,7 @@ APP_KEYS = frozenset(
         "task",
         "control_hz",
         "action_horizon",
+        "execution_horizon",
         "action_timeout_s",
         "stale_after_s",
         "max_stall_ticks",
@@ -622,6 +623,9 @@ class AppConfig:
     sync_above_ms: float | None = None
     ## None: `run.policy_config()` sets it (1000 ms); System 0's, as `sync_above_ms` is the plain loop's.
     sys0_sync_above_ms: float | None = None
+    ## None: `dream.pacing.EXECUTION_HORIZON` (30 rows). Set lower (e.g. 12-20) on fast serves (2-step CFG=1.0)
+    ## for tighter reactivity; validated <= action_horizon.
+    execution_horizon: int | None = None
     ## 640x360: the serve resizes to the model's input anyway, and 720p would
     ## cost 3-4x the upload for nothing.
     policy_image_size: tuple[int, int] = (640, 360)
@@ -776,6 +780,14 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
         )
         for side, key in (("left", "follower_l"), ("right", "follower_r"))
     }
+    action_horizon = _read_int(raw, "action_horizon", "", minimum=1)
+    execution_horizon = (
+        None if raw.get("execution_horizon") is None else _read_int(raw, "execution_horizon", "", minimum=1)
+    )
+    if execution_horizon is not None and execution_horizon > action_horizon:
+        raise errors.ConfigError(
+            f"config key 'execution_horizon' ({execution_horizon}) must not exceed 'action_horizon' ({action_horizon})"
+        )
     return AppConfig(
         body=body,
         custom=custom,
@@ -786,7 +798,8 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
         cameras=cameras,
         task=_read_optional_task(raw),
         control_hz=control_hz,
-        action_horizon=_read_int(raw, "action_horizon", "", minimum=1),
+        action_horizon=action_horizon,
+        execution_horizon=execution_horizon,
         action_timeout_s=action_timeout_s,
         stale_after_s=_read_positive_float(raw, "stale_after_s", ""),
         max_stall_ticks=_read_stall_ticks(raw, os.fspath(path), control_hz, action_timeout_s),

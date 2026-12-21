@@ -427,8 +427,27 @@ def test_a_run_refused_for_money_homes_the_arms_and_keeps_the_refusal(
         assert all(len(robot.commands) > written_before[name] for name, robot in parts.robots.items())
         assert parts.controller.last_error is not None
         assert parts.controller.last_error["error_code"] == reason
+        # The Live View hears it in `idle` too, or the page says nothing about why the run stopped.
+        said = station._live_error(controller)
+        assert said is not None and said[1] == reason and said[0] == controller.last_error["message"]
 
     asyncio.run(scenario())
+
+
+def test_an_idle_station_reports_no_error_but_a_refusal_for_money() -> None:
+    """In `idle` the Live View hears only a money refusal that ended the last run, never an older fault."""
+
+    class Controller:
+        state = station.IDLE
+        loop = None
+        last_error: dict[str, object] | None = None
+
+    controller = Controller()
+    assert station._live_error(controller) is None  # type: ignore[arg-type]
+    controller.last_error = {"message": "camera gone", "error_code": "CameraError"}
+    assert station._live_error(controller) is None  # type: ignore[arg-type]
+    controller.last_error = {"message": "out", "error_code": "no_credits"}
+    assert station._live_error(controller) == ("out", "no_credits")  # type: ignore[arg-type]
 
 
 # A refused key
@@ -438,7 +457,8 @@ HOME_POSE = [0.0] * 6 + [1.0]
 
 
 def key_refused(reason: str = station.KEY_REFUSED_REASON) -> dream.DreamAuthError:
-    """The refusal the gateway answers for a key the platform's export marks `disabled` (out of credit, over cap)."""
+    """The refusal the gateway answers for a key the platform's export marks `disabled` (revoked, or the account
+    suspended)."""
     return dream.DreamAuthError(
         f"DreamAPI refused the inference request: DA-1000 UNAUTHORIZED ({reason})", code="DA-1000", reason=reason
     )
@@ -462,8 +482,8 @@ def assert_holding(parts: Station) -> None:
 def test_a_run_whose_key_is_refused_brings_the_arms_home_and_ends_in_key_refused(
     build: Callable[..., Station], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """`home_on_key_refused` on: the gateway refusing the key mid-run (`DA-1000 disabled`: out of credit or
-    over the spend cap) ends the loop, which holds the arms and closes the client; then the station moves both arms
+    """`home_on_key_refused` on: the gateway refusing the key mid-run (`DA-1000 disabled`: the key revoked, or
+    the account suspended) ends the loop, which holds the arms and closes the client; then the station moves both arms
     home through `homing` and ends in `error` with `error_code` `key_refused`, the envelope kept. The next start is
     accepted from there."""
     parts = build(home_on_key_refused=True)
@@ -474,8 +494,10 @@ def test_a_run_whose_key_is_refused_brings_the_arms_home_and_ends_in_key_refused
         assert status["last_error"]["error_code"] == errors.KEY_REFUSED == "key_refused"
         assert status["last_error"]["type"] == "DreamAuthError"
         assert status["last_error"]["code"] == "DA-1000" and status["last_error"]["reason"] == "disabled"
-        assert "out of credit" in status["last_error"]["message"]
-        assert status["last_error"]["message"].endswith("the arms went home")
+        # The station's words go on their own line above the error's `Code:` line, never after it.
+        *_, run, code = status["last_error"]["message"].split("\n")
+        assert run.startswith("Run:  ") and "switched off" in run and run.endswith("the arms went home")
+        assert code == "Code: DA-1000 disabled"
         assert parts.clients[0].closed
         await parts.controller.start()
         assert parts.controller.last_error is None
@@ -551,7 +573,7 @@ def test_a_key_refused_home_move_refuses_start_stop_and_home_until_it_ends_and_c
 def test_every_other_fault_still_holds_the_arms_with_the_flag_on(
     build: Callable[..., Station], error: dream.DreamError
 ) -> None:
-    """Only `disabled` is the refusal of a key out of credit: another `DA-1000` reason and every other fault that
+    """Only `disabled` is the refusal of a switched-off key: another `DA-1000` reason and every other fault that
     ends a run leave the arms holding the run's last command, as before."""
     parts = build(home_on_key_refused=True)
 
@@ -584,8 +606,9 @@ def test_a_refused_key_with_a_dead_arm_never_homes_and_says_the_arms_hold(
     asyncio.run(scenario())
     assert parts.controller.last_error is not None
     assert parts.controller.last_error["error_code"] == "disabled"
-    assert "the arms were not homed" in parts.controller.last_error["message"]
-    assert "'left'" in parts.controller.last_error["message"]
+    *_, run, code = parts.controller.last_error["message"].split("\n")
+    assert run.startswith("Run:  the arms were not homed") and "'left'" in run
+    assert code == "Code: DA-1000 disabled"
     assert_holding(parts)
 
 

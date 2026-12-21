@@ -109,9 +109,10 @@ def read_calibration(path: str, joints: tuple[motor_arm.Joint, ...]) -> dict[str
         raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise errors.ConfigError(
-            f"the calibration file {path} is not there: calibrate the arm with dreamcli setup (step 1 calibrates an "
-            "SO-101) or lerobot-calibrate, which write it under ~/.cache/huggingface/lerobot/calibration/, and give "
-            "that file's path"
+            f"the calibration file {path} is not there: calibrate the arm with lerobot-calibrate, which writes it "
+            "under ~/.cache/huggingface/lerobot/calibration/robots/so_follower/ "
+            "(so101_follower/ with older LeRobot and the wizard's own), "
+            "and give that file's path"
         ) from exc
     except (OSError, ValueError) as exc:
         raise errors.ConfigError(f"the calibration file {path} does not load: {exc}") from exc
@@ -473,7 +474,7 @@ class FeetechChain:
             raise errors.ArmError(
                 f"arm '{self.name}' on {self.port} holds another calibration than {self._calibration_path}: "
                 f"{', '.join(differ)}. Is that file this arm's (a swapped cable puts the other arm here)? Name this "
-                "arm's file, or calibrate it again: dreamcli setup calibrates an SO-101 on its step 1"
+                "arm's file, or calibrate it again with lerobot-calibrate and name the file it writes"
             )
 
 

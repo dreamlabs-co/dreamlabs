@@ -413,7 +413,7 @@ def test_a_run_ended_by_a_refusal_marked_not_retryable_keeps_it_in_rollout_json(
         async with harness.loop:
             await harness.loop.step(0.0)
 
-    with pytest.raises(errors.ControlLoopError, match="not retryable"):
+    with pytest.raises(errors.ControlLoopError, match="would get the same answer"):
         asyncio.run(scenario())
     recorder.wait()
 
@@ -564,3 +564,91 @@ def test_the_config_turns_rollouts_on_and_rejects_typos(tmp_path: pathlib.Path) 
     path.write_text(base + "rollouts: {enable: false}\n")
     with pytest.raises(config.errors.ConfigError, match="rollouts"):
         config.load(path)
+
+
+def one_arm_recorder(directory: pathlib.Path, side: str) -> rollouts.Recorder:
+    """A recorder for a one-arm station whose one arm is `side`, six joints, with the test station's settings."""
+    return rollouts.Recorder(
+        config.RolloutsConfig(dir=str(directory), robot_name="test-bot"),
+        body="so101",
+        checkpoint="dreamlabs/test-ckpt",
+        run_number=1,
+        fps=30.0,
+        camera_names=conftest.CAMERA_NAMES,
+        joints={side: 6},
+        robot_id=None,
+        settings={key: conftest.LOOP_DEFAULTS[key] for key in rollouts.SETTINGS},
+    )
+
+
+def two_sided_tick(i: int) -> tuple[Any, ...]:
+    """#tick_arguments with the left arm at 1 and the right at 2, so a vector shows which arm it holds."""
+    t_s, chunk, row, _, _, frames = tick_arguments(i)
+    left = types.ArmState(np.full(6, 1.0), np.zeros(6), 0.1, None, None)
+    right = types.ArmState(np.full(6, 2.0), np.zeros(6), 0.2, None, None)
+    action = types.Action(types.ArmCommand(np.full(6, 1.5), 0.3), types.ArmCommand(np.full(6, 2.5), 0.4))
+    return t_s, chunk, row, types.RobotState(left, right, t_s), action, frames
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_one_arm_episode_holds_its_one_arm_alone_named_by_its_side(tmp_path: pathlib.Path, side: str) -> None:
+    """A one-arm station's episode holds 7 numbers per vector, the one arm's joints and gripper named by its side,
+    and nothing of the parked stand-in; `rollout.json` names that arm alone."""
+    recorder = one_arm_recorder(tmp_path, side)
+    recorder.begin("pick up the cup")
+    for i in range(TICKS):
+        recorder.tick(*two_sided_tick(i))
+    recorder.end("stopped")
+    recorder.wait()
+
+    root = only_episode(tmp_path)
+    assert json.loads((root / "rollout.json").read_text())["joints"] == {side: 6}
+    names = [f"{side}_joint_{i}" for i in range(6)] + [f"{side}_gripper"]
+    features = json.loads((root / "meta/info.json").read_text())["features"]
+    assert features["observation.state"]["names"] == names and features["action"]["names"] == names
+    table = pq.read_table(root / "data/chunk-000/episode_000000.parquet")
+    state = np.array(table["observation.state"].to_pylist())
+    action = np.array(table["action"].to_pylist())
+    measured, grip, commanded, grip_cmd = (1.0, 0.1, 1.5, 0.3) if side == "left" else (2.0, 0.2, 2.5, 0.4)
+    assert state.shape == action.shape == (TICKS, 7)
+    assert state[:, :6] == pytest.approx(np.full((TICKS, 6), measured)) and state[:, 6] == pytest.approx(grip)
+    assert action[:, :6] == pytest.approx(np.full((TICKS, 6), commanded)) and action[:, 6] == pytest.approx(grip_cmd)
+
+
+def test_a_one_arm_episode_passes_the_dream_dataset_check_as_one_arm(tmp_path: pathlib.Path) -> None:
+    """The upload check accepts a one-arm rollouts folder against a one-arm embodiment, 7 wide."""
+    ticks = validation.min_episode_frames(30)
+    recorder = one_arm_recorder(tmp_path, "right")
+    recorder.begin("pick up the cup")
+    for i in range(ticks):
+        recorder.tick(*two_sided_tick(i))
+    recorder.end("stopped")
+    recorder.wait()
+
+    body = embodiments.parse(
+        {
+            "state": {"right_arm": [0, 6], "right_gripper": [6, 7]},
+            "action": {"right_arm": [0, 6], "right_gripper": [6, 7]},
+            "video": {name: f"observation.images.{name}" for name in conftest.CAMERA_NAMES},
+        }
+    )
+    summary = validation.check_dataset(validation.list_files(tmp_path), body, validation.DirectoryReader(tmp_path))
+    assert (summary["episodes"], summary["state_dim"], summary["action_dim"]) == (1, 7, 7)
+
+
+@pytest.mark.parametrize("joints", [{}, {"middle": 6}, {"left": 6, "third": 6}])
+def test_a_recorder_refuses_joints_that_name_no_arm_or_another_side(
+    tmp_path: pathlib.Path, joints: dict[str, int]
+) -> None:
+    with pytest.raises(ValueError, match="expected one or both of"):
+        rollouts.Recorder(
+            config.RolloutsConfig(dir=str(tmp_path)),
+            body="so101",
+            checkpoint="c",
+            run_number=1,
+            fps=30.0,
+            camera_names=(),
+            joints=joints,
+            robot_id=None,
+            settings={key: conftest.LOOP_DEFAULTS[key] for key in rollouts.SETTINGS},
+        )

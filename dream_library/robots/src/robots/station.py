@@ -34,12 +34,12 @@ The safety rules the controller enforces:
 - A home move or a reset, once started, runs to its end whatever happens to the caller that asked for it: the
   Live View link dropping or an API call timing out cancels the wait, never the move, so the state always
   lands in `idle` or `error` and never sticks in `homing` or `resetting`.
-- A run DreamAPI ends by refusing the key as `disabled` (the account is out of credit or over its spending limit, or
-  the key was revoked) is followed by the same home move unless the station file sets `home_on_key_refused: false`,
-  only once the loop's `__aexit__` has left the arms holding, only when no stop was asked meanwhile, and only when
-  both drivers answer; it ends in `error` with `error_code` #robots.errors.KEY_REFUSED. A run refused `over_cap`
-  (the owner's monthly budget cap) or `no_credits` (the owner's prepaid credits ran out) fails as any other, then
-  the arms go home all the same, keeping that refusal as `last_error`. Every other failure leaves the arms holding.
+- A run DreamAPI ends by refusing the key as `disabled` (the key was revoked, or the account suspended) is followed
+  by the same home move unless the station file sets `home_on_key_refused: false`, only once the loop's `__aexit__`
+  has left the arms holding, only when no stop was asked meanwhile, and only when both drivers answer; it ends in
+  `error` with `error_code` #robots.errors.KEY_REFUSED. A run refused `over_cap` (the owner's monthly budget cap)
+  or `no_credits` (the owner's prepaid credits ran out) fails as any other, then the arms go home all the same,
+  keeping that refusal as `last_error`. Every other failure leaves the arms holding.
 
 @see StationController, serve(), main()
 """
@@ -92,6 +92,11 @@ STOPPING = "stopping"
 HOMING = "homing"
 RESETTING = "resetting"
 ERROR = "error"
+
+## What the station adds to the refused key's error when a run ends on `disabled` and the arms went home. Running out
+## of credit or over the spending limit is `no_credits` or `over_cap` now (`PLATFORM_KEY_NO_CREDITS_REASON`), so
+## `disabled` is a key revoked or an account suspended.
+_KEY_REFUSED_NOTE = "the key was switched off, so the run stopped and the arms went home"
 
 ## The inference log the station CLI writes when the config names none: one file per station, appended across runs.
 DEFAULT_INFERENCE_LOG = "~/robots-inference.jsonl"
@@ -585,7 +590,9 @@ class StationController:
             self._home_task = None
         if missed:
             missed_words = "; ".join(f"arm '{name}' did not reach home: {why}" for name, why in sorted(missed.items()))
-            after = "" if refused is None else f"the API key was refused ({refused}), and homing after it: "
+            # The refusal's one-line message: the page matches this sentence on one line (`STATION_REFUSALS`).
+            said = "" if refused is None else dream.errors.message_of(refused)
+            after = "" if refused is None else f"the API key was refused ({said}), and homing after it: "
             self.last_error = {
                 "type": "HomeError",
                 "message": f"{after}{missed_words}; press Reset to open it again",
@@ -599,8 +606,7 @@ class StationController:
         else:
             self.last_error = {
                 "type": type(refused).__name__,
-                "message": f"{refused}; the account is out of credit or over its spending limit, or the key was "
-                "revoked, so the run stopped and the arms went home",
+                "message": errors.with_run_note(str(refused), _KEY_REFUSED_NOTE) or f"{refused}; {_KEY_REFUSED_NOTE}",
                 "code": refused.code,
                 "reason": refused.reason,
                 "error_code": errors.KEY_REFUSED,
@@ -999,10 +1005,11 @@ class StationController:
             _log.error("station: run %d's key was refused, but arm %r is dead; not homing", self.run_number, dead[0])
             self._record_error(exc)
             assert self.last_error is not None
-            self.last_error["message"] = (
-                f"{exc}; the arms were not homed and hold where the run stopped, because arm {dead[0]!r} stopped "
+            not_homed = (
+                f"the arms were not homed and hold where the run stopped, because arm {dead[0]!r} stopped "
                 "answering: support it, then press Reset"
             )
+            self.last_error["message"] = errors.with_run_note(str(exc), not_homed) or f"{exc}; {not_homed}"
             self._set_state(ERROR)
             return
         _log.error("station: run %d ended: DreamAPI refused the key (%s); homing the arms", self.run_number, exc)
@@ -1290,8 +1297,11 @@ def _live_arms(controller: StationController, loop: Any) -> dict[str, Any]:
 
 def _live_error(controller: StationController) -> tuple[str, str | None] | None:
     """Why no actions reach the arms, `(message, code)`: in `error` what ended the run, while running the DreamAPI
-    error the loop is still retrying; None otherwise."""
-    if controller.state == ERROR and controller.last_error is not None:
+    error the loop is still retrying, and in `idle` a refusal for money (`over_cap`, `no_credits`) that ended the last
+    run, whose arms went home (_home_when_paused()), until the next start or Home clears it; None otherwise. Without
+    that last case the page said nothing at all about a run its owner's credits ended."""
+    paused = controller.last_error is not None and controller.last_error.get("error_code") in _PAUSED_FOR
+    if controller.last_error is not None and (controller.state == ERROR or (controller.state == IDLE and paused)):
         message, code = controller.last_error.get("message"), controller.last_error.get("error_code")
     elif controller.state == RUNNING and controller.loop is not None:
         message, code = controller.loop.refill_error, controller.loop.refill_error_code

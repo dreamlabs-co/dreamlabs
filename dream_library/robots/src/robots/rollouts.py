@@ -77,11 +77,26 @@ def _write_frame(container: Any, stream: Any, rgb: npt.NDArray[np.uint8], pts: i
 class _Episode:
     """The threads and queues of one episode being recorded; `failure` and `error` say why it stopped early."""
 
-    def __init__(self, root: pathlib.Path, camera_names: Sequence[str], fps: float, journal: pathlib.Path) -> None:
+    def __init__(
+        self,
+        root: pathlib.Path,
+        camera_names: Sequence[str],
+        fps: float,
+        journal: pathlib.Path,
+        arms: Sequence[str],
+    ) -> None:
         """Starts the journal thread, writing `journal` (`rollout_episode.journal_file()`), and one encoder thread per
-        camera in the episode folder `root`."""
+        camera in the episode folder `root`.
+
+        @param root The episode folder.
+        @param camera_names The cameras to encode.
+        @param fps The tick rate.
+        @param journal The journal file.
+        @param arms The arms each journal row holds, in order (`rollout_episode.recorded_arms()`).
+        """
         self.root = root
         self._journal_path = journal
+        self._arms = tuple(arms)
         self.failure: str | None = None
         self.error: str | None = None
         self._fps = fps
@@ -151,8 +166,9 @@ class _Episode:
                         np.savez(self.root / rollout_episode.CHUNKS_DIR / f"reply_{item[1]:06d}.npz", **item[2])
                         continue
                     _, t_s, chunk, row, state, action = item
-                    values = [t_s, chunk, row, *_vector(state.left), *_vector(state.right)]
-                    values += [*_vector(action.left), *_vector(action.right)]
+                    values = [t_s, chunk, row]
+                    values += [x for arm in self._arms for x in _vector(getattr(state, arm))]
+                    values += [x for arm in self._arms for x in _vector(getattr(action, arm))]
                     journal.write(np.array(values, dtype=np.float64).tobytes())
                     written += 1
                     if written % flush_every == 0:
@@ -221,11 +237,14 @@ class Recorder:
         @param run_number The run's ordinal, in the folder name.
         @param fps The tick rate.
         @param camera_names The configured cameras, which every episode records.
-        @param joints Per arm, `"left"` and `"right"`, its joints (`robots.followers.FollowerArm.dof`): the width of
-            its part of every recorded vector.
+        @param joints Per arm recorded, `"left"`, `"right"` or both, its joints
+            (`robots.followers.FollowerArm.dof`): the width of its part of every recorded vector. A one-arm station
+            names its one arm alone, so the arm it does not have is never recorded.
         @param robot_id The `live.robot_id`, or None without a live section.
         @param settings The run's value of each of #SETTINGS.
+        @throws ValueError When `joints` names no arm, or a side that is not `"left"` or `"right"`.
         """
+        rollout_episode.recorded_arms(joints)
         self.episodes: list[pathlib.Path] = []
         self._dir = pathlib.Path(cfg.dir).expanduser()
         self._fixed: dict[str, Any] = {
@@ -276,7 +295,8 @@ class Recorder:
         except OSError as exc:
             raise RolloutError(f"rollout folder {folder} cannot be written: {exc}") from exc
         journal = rollout_episode.journal_file(folder, self._fixed["joints"])
-        self._episode = _Episode(folder, self._fixed["cameras"], self._fixed["fps"], journal)
+        arms = rollout_episode.recorded_arms(self._fixed["joints"])
+        self._episode = _Episode(folder, self._fixed["cameras"], self._fixed["fps"], journal, arms)
         self.episodes.append(folder)
         _log.info("rollouts: saving this run to %s", folder)
         return folder

@@ -6,8 +6,10 @@ recorder (`robots.rollouts`) writes crash-safe raw files: `ticks.f64` (`ticks_wi
 joints, #journal_file()), one float64 row per commanded tick, and one fragmented MP4 per camera. #finish() turns them
 into the parquet, the final MP4s (a remux, no re-encode) and `meta/`, and deletes the raw ones. A killed run keeps them
 with an `INCOMPLETE.txt` holding its pid; a later run finishes it. `timestamp` is `frame_index / fps`;
-`rollout.t_monotonic_s` is the loop's clock. `rollout.json` carries each arm's joint count (`joints`), which sets the
-width of the journal's rows and of the state and action vectors.
+`rollout.t_monotonic_s` is the loop's clock. `rollout.json` carries each recorded arm's joint count (`joints`), which
+sets the width of the journal's rows and of the state and action vectors. A one-arm station records its one arm alone
+(`joints` names one side), so its vectors hold that arm's joints and gripper, named by its side (`left_joint_0`, ...,
+`left_gripper`), and nothing of the arm it does not have.
 
 @see finish(), unfinished()
 """
@@ -31,11 +33,13 @@ from robots import errors
 JOURNAL_HEAD = 3
 ## Each arm's joints in an episode whose `rollout.json` does not carry them (an older recording): six per arm.
 JOINTS_BEFORE_WIDTHS = {"left": 6, "right": 6}
+## The sides an episode can record, in the order its vectors hold them.
+SIDES = ("left", "right")
 
 JOURNAL_NAME = "ticks.f64"
-## The journal of an episode whose arms are not both six joints. A robots release from before each arm counted its own
-## joints reads #JOURNAL_NAME as rows of two six-joint arms, so it finds no journal here (an empty episode) instead of
-## misreading one.
+## The journal of an episode whose arms are not both six joints, one-arm episodes included. A robots release from
+## before each arm counted its own joints reads #JOURNAL_NAME as rows of two six-joint arms, so it finds no journal
+## here (an empty episode) instead of misreading one.
 WIDE_JOURNAL_NAME = "ticks_wide.f64"
 INFO_NAME = "rollout.json"
 MARKER_NAME = "INCOMPLETE.txt"
@@ -59,7 +63,7 @@ def journal_file(root: pathlib.Path, joints: Mapping[str, int]) -> pathlib.Path:
     """Where an episode's journal lives: #JOURNAL_NAME when both arms have six joints, else #WIDE_JOURNAL_NAME.
 
     @param root The episode folder.
-    @param joints Per arm, `"left"` and `"right"`, its joints (`rollout.json`'s `joints`).
+    @param joints Per recorded arm, its joints (`rollout.json`'s `joints`).
     @return The path.
     """
     return root / (JOURNAL_NAME if dict(joints) == JOINTS_BEFORE_WIDTHS else WIDE_JOURNAL_NAME)
@@ -98,15 +102,29 @@ def read_info(root: pathlib.Path) -> dict[str, Any]:
     return info
 
 
-def vector_names(joints: Mapping[str, int]) -> list[str]:
-    """The names of the measured and of the commanded vector: per arm, left then right, its joints then its gripper.
+def recorded_arms(joints: Mapping[str, int]) -> tuple[str, ...]:
+    """The arms an episode records, in the order its vectors hold them: left then right, each one `joints` names.
 
-    @param joints Per arm, `"left"` and `"right"`, its joints (`robots.followers.FollowerArm.dof`).
+    @param joints Per recorded arm, `"left"`, `"right"` or both, its joints (`rollout.json`'s `joints`).
+    @return The sides, one or two.
+    @throws ValueError When `joints` names no arm, or a side that is not one of #SIDES.
+    """
+    if not joints or set(joints) - set(SIDES):
+        raise ValueError(f"rollout joints name the arms {sorted(joints)}; expected one or both of {list(SIDES)}")
+    return tuple(side for side in SIDES if side in joints)
+
+
+def vector_names(joints: Mapping[str, int]) -> list[str]:
+    """The names of the measured and of the commanded vector, per recorded arm.
+
+    Left then right, each one `joints` names: its joints, then its gripper.
+
+    @param joints Per recorded arm, its joints (`robots.followers.FollowerArm.dof`).
     @return The names, `joint_<i>` in radians and `gripper` in `[0, 1]`, each prefixed by its arm.
     """
     return [
         f"{arm}_{part}"
-        for arm in ("left", "right")
+        for arm in recorded_arms(joints)
         for part in [*(f"joint_{i}" for i in range(joints[arm])), "gripper"]
     ]
 

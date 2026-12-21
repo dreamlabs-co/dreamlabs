@@ -1307,8 +1307,11 @@ class ControlLoop:
             return
         except (dream.DreamError, errors.ControlLoopError) as exc:
             if isinstance(exc, dream.DreamServerError) and not exc.retryable:
+                # A labelled error already says why and what to do (its Why and Fix lines), so its Run line is short
+                # and leaves the room under the Live View's bound to them; an older one gets DreamAPI's help here.
+                note = f"DreamAPI marks this refusal not retryable, so the run stops{_refusal_help(exc.reason)}"
                 raise errors.ControlLoopError(
-                    f"{exc}. DreamAPI marks this refusal not retryable, so the run stops{_refusal_help(exc.reason)}",
+                    errors.with_run_note(str(exc), _NOT_RETRYABLE_NOTE) or f"{exc}. {note}",
                     reason=errors.error_code(exc),
                 ) from exc
             # The one narrow except: a policy fault costs one refill, not the
@@ -1423,11 +1426,28 @@ class ControlLoop:
         self._serve_fault_count = self._serve_fault_count + 1 if message == self._serve_fault else 1
         self._serve_fault = message
         if self._serve_fault_count >= SERVE_FAULT_REPEATS:
-            raise errors.ControlLoopError(
+            stopped = (
                 f"the policy server failed the request {self._serve_fault_count} times in a row with the same error, "
-                f"so asking again will not help; the run stops. Fix what it names, then start again. {message}",
+                "so asking again will not help; the run stops. Fix what it names, then start again"
+            )
+            raise errors.ControlLoopError(
+                errors.with_run_note(message, stopped) or f"{stopped}. {message}",
                 reason=errors.error_code(exc),
             ) from exc
+
+    def _stopped_on_refill(self, stopped: str) -> str:
+        """Why the run stops, with the refill failure that emptied the buffer when one stands.
+
+        A `dream` error's text keeps its own lines and gains a `Run:` line above its `Code:` line
+        (`errors.with_run_note`), so its first line is said once; any other text follows the stop's words as before.
+
+        @param stopped What the loop saw, e.g. "action buffer empty for 241 consecutive ticks ...".
+        @return The stop's message.
+        """
+        if not self.refill_error:
+            return stopped
+        noted = errors.with_run_note(self.refill_error, f"{stopped}, so the run stopped")
+        return noted or f"{stopped}; the last get_action failed: {self.refill_error}"
 
     def _defer_retry(self, exc: Exception, now_s: float) -> None:
         """Logs a failed refill; one that would come back at once also holds the next refill (#_retry_after_s).
@@ -1888,12 +1908,8 @@ class ControlLoop:
             if now_s - self._first_chunk_from_s > self._first_chunk_timeout_s:
                 warmed = self._first_chunk_from_s > self._first_tick_s
                 since = "the last pool_warming answer" if warmed else "the first tick"
-                because = f"; the last get_action failed: {self.refill_error}" if self.refill_error else ""
-                raise errors.ControlLoopError(
-                    f"no action chunk within first_chunk_timeout_s={self._first_chunk_timeout_s:g} s of "
-                    f"{since}{because}",
-                    reason=self.refill_error_code,
-                )
+                stopped = f"no action chunk within first_chunk_timeout_s={self._first_chunk_timeout_s:g} s of {since}"
+                raise errors.ControlLoopError(self._stopped_on_refill(stopped), reason=self.refill_error_code)
             return
         self._stall_ticks += 1
         self._stall_count += 1
@@ -1901,13 +1917,12 @@ class ControlLoop:
         if self._stall_ticks > self._max_stall_ticks:
             # The stall names what emptied the buffer when a refill failure stands, so the station's `last_error`
             # and the page say "the serve limit" or "wrong shape for this body", not "the buffer ran dry".
-            because = f"; the last get_action failed: {self.refill_error}" if self.refill_error else ""
             held_s = self._stall_ticks * self._period_s
-            raise errors.ControlLoopError(
+            stopped = (
                 f"action buffer empty for {self._stall_ticks} consecutive ticks ({held_s:.2f} s), "
-                f"more than max_stall_ticks={self._max_stall_ticks}{because}",
-                reason=self.refill_error_code,
+                f"more than max_stall_ticks={self._max_stall_ticks}"
             )
+            raise errors.ControlLoopError(self._stopped_on_refill(stopped), reason=self.refill_error_code)
         _log.warning("stall %d/%d: no action chunk yet, holding", self._stall_ticks, self._max_stall_ticks)
 
     def _hold(self) -> None:
@@ -2278,9 +2293,14 @@ def run_teardown(what: str, action: Callable[[], object]) -> bool:
     return True
 
 
+## The Run line of a run a refusal DreamAPI marks not retryable stopped, above the error's Code line.
+_NOT_RETRYABLE_NOTE = "the run stopped, since asking again right away would get the same answer"
+
+
 def _refusal_help(reason: str | None) -> str:
     """DreamAPI's customer words for a refusal's reason (`shared.contracts.envelope.REASON_HELP`): what happened and
-    what to do, so a run stopped by `max_serves` says that Dream-1 is at max capacity, and what then.
+    what to do, so a run stopped by `max_serves` says that the model is at max capacity, and what then; for an error
+    with no labelled lines, whose text says neither.
 
     @param reason The refusal's reason, e.g. `max_serves`; None when the answer carried none.
     @return `. <meaning> <action>`, or an empty string for a reason the contract does not know.

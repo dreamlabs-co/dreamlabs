@@ -178,7 +178,7 @@ def test_an_so101_port_may_be_named_by_its_usb_port(tmp_path: pathlib.Path) -> N
     [
         ({"can_channel": "/dev/ttyACM0"}, r"name the arm's serial port by id"),
         ({"home": [0.1, -1.6, 1.4, 1.0, -1.4, 0.2]}, r"follower_r.home' ends in 0.2: an SO-101 has five joints"),
-        ({"calibration": "nowhere.json"}, r"nowhere.json is not there: calibrate the arm with dreamcli setup"),
+        ({"calibration": "nowhere.json"}, r"nowhere.json is not there: calibrate the arm with lerobot-calibrate"),
         ({"gripper_open_deg": 90.0}, r"unknown"),
     ],
 )

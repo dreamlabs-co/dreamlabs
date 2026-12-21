@@ -1,6 +1,6 @@
 [project]
 name = "dream-robots"
-version = "0.8.0"
+version = "0.8.1"
 description = "Public inference control loop for a bimanual YAM, Makers Arm, Metal arm or SO-101 driven by a dream policy."
 readme = "README.md"
 license = "Apache-2.0"

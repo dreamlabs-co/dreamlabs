@@ -20,9 +20,12 @@ the two errors only the dataset upload raises, are not in the `dream` namespace:
 One more type here is a warning, not an error: #DreamSlowNetworkWarning, issued (never raised) when the inference
 client's recent round trips stay slow. Its page says how to silence it.
 
-What an error says starts with one plain line for a person: what happened and what to do (#LINES, line_for()). The
-next line is what the client knew when it raised: for a refusal the answer's code, name, reason and detail, as before,
-so support can still read them; code that branches reads the attributes, never the text.
+What an error says starts with one plain line for a person: what happened and what to do (#LINES, line_for()). Under
+it come labelled lines, in this order: `Why:` (for a refusal the answer's own detail, for an error the client raises
+itself its message), `Fix:` (only where the client knows what to change) and `Code:` (a refusal's code and reason, or
+the error's class), so support can still read them; a terminal cannot follow a link, so the line names Discord with
+its address (#DISCORD_URL). message_of() is the message on one line, for logs and for a sentence that quotes the
+error; code that branches reads the attributes, never the text.
 
 @par Example
 ```python
@@ -43,6 +46,10 @@ def act(client, observation):
 """
 
 import math
+import re
+
+## Where the lines' "Discord" is: a terminal shows the address after the word, since it cannot follow a link.
+DISCORD_URL = "https://discord.gg/5VPPWbBEb"
 
 ## The one line a person reads first, per error: keyed by the answer's `reason` for a refusal of get_action(), and by
 ## the exception's class name for an error the client raises itself. `{wait}` is filled by line_for(). The refusals'
@@ -51,6 +58,10 @@ LINES: dict[str, str] = {
     # DA-0001: the session was replaced in the middle of an episode (#DreamSessionExpired).
     "expired": "Things went quiet, so we paused. Park your robot safely and let's pick it back up.",
     "unknown": (
+        "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    "unknown_session": (
         "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
         "support@dreamlabs.co or ask on Discord."
     ),
@@ -172,20 +183,25 @@ class DreamError(Exception):
     Raised as itself for a call on a client after close(), and for a second call on one inference client while the
     first is still running: an inference client serves one thread, so use one client per thread.
 
-    `str(error)` is the error's line from #LINES, then on the next line the message it was raised with; an error with
-    no line is its message alone.
+    `str(error)` is the error's line from #LINES, then the labelled lines of _labelled(): `Why:` the message it was
+    raised with, and `Code:` its class; an error with no line is its message alone.
     """
 
     def __str__(self) -> str:
-        """The error's line for a person, then the message it was raised with."""
+        """The error's line for a person, then why, what to change and its code, one labelled line each."""
         message = super().__str__()
         line = self._line()
         if line is None:
             return message
-        return f"{line}\n{message}" if message else line
+        labelled = "\n".join(f"{label + ':':<5} {text}" for label, text in self._labelled(message) if text)
+        return f"{_with_discord_url(line)}\n{labelled}" if labelled else _with_discord_url(line)
 
     def _line(self) -> str | None:
         return line_for(type(self).__name__)
+
+    def _labelled(self, message: str) -> list[tuple[str, str | None]]:
+        """The lines under the error's line, as (label, text) pairs in order; a pair with no text is left out."""
+        return [("Why", message), ("Code", type(self).__name__)]
 
 
 class DreamConfigError(DreamError, ValueError):
@@ -274,9 +290,12 @@ class DreamServerError(DreamError, RuntimeError):
     - retryable: Whether the same call may be made again: as the model's answer says for get_action(), and True for an
       HTTP 5xx answer of the other calls.
     - retry_after_s: Seconds to wait before calling again, or None.
-    - message: The message, with the answer's code, name, reason and detail; `str(error)` is the reason's line from
-      #LINES (its wait from `retry_after_s`), then this on the next line, or this alone for an answer without a
-      reason.
+    - message: The message on one line, with the answer's code, name, reason and detail (message_of() gives it too);
+      `str(error)` is the reason's line from #LINES (its wait from `retry_after_s`), then `Why:` the answer's
+      `detail`, `Fix:` the `hint` and `Code:` the code and reason, or this alone for an answer without a reason.
+    - detail: The answer's own detail (empty when it gave none), or None when the error was raised without the
+      answer's parts, which makes the message the `Why:` line.
+    - hint: What the client says to change, or None.
     """
 
     def __init__(
@@ -286,6 +305,8 @@ class DreamServerError(DreamError, RuntimeError):
         reason: str | None = None,
         retryable: bool = False,
         retry_after_s: float | None = None,
+        detail: str | None = None,
+        hint: str | None = None,
     ) -> None:
         """Stores the answer's fields as they came; the client raises it, a caller never needs to construct one.
 
@@ -294,6 +315,8 @@ class DreamServerError(DreamError, RuntimeError):
         @param reason The answer's reason.
         @param retryable Whether the same call may be made again.
         @param retry_after_s Seconds to wait before calling again.
+        @param detail The answer's own detail, for the `Why:` line.
+        @param hint What to change, for the `Fix:` line.
         """
         super().__init__(message)
         self.message = message
@@ -301,9 +324,20 @@ class DreamServerError(DreamError, RuntimeError):
         self.reason = reason
         self.retryable = retryable
         self.retry_after_s = retry_after_s
+        self.detail = detail
+        self.hint = hint
 
     def _line(self) -> str | None:
         return line_for(self.reason, self.retry_after_s) if self.reason else None
+
+    def _labelled(self, message: str) -> list[tuple[str, str | None]]:
+        if self.code is None:
+            return [("Why", message)]
+        code = f"{self.code} {self.reason}" if self.reason else self.code
+        # Raised without the answer's parts (detail and hint both None), the message is the why; an empty detail says
+        # the answer gave none.
+        why = message if self.detail is None and self.hint is None else self.detail
+        return [("Why", why), ("Fix", self.hint), ("Code", code)]
 
 
 class DreamAuthError(DreamServerError):
@@ -391,6 +425,11 @@ def line_for(key: str, retry_after_s: float | None = None) -> str | None:
     """
     line = LINES.get(key)
     return None if line is None else line.replace("{wait}", _wait_words(retry_after_s))
+
+
+def _with_discord_url(line: str) -> str:
+    """A line with #DISCORD_URL after each "Discord", for a terminal that cannot follow a link."""
+    return re.sub(r"\bDiscord\b", f"Discord ({DISCORD_URL})", line)
 
 
 def message_of(error: BaseException) -> str:

@@ -80,10 +80,14 @@ GRIPPER_SKIPPED = (
 ## keeps.
 SO101_HOME_DEG: tuple[float, ...] = (0.0, -95.0, 80.0, 0.0, -90.0, 0.0)
 
-## Where `lerobot-calibrate` writes an SO-101 follower's calibration files, one per robot id.
+## Where the wizard writes an SO-101 follower's calibration files, one per robot id, and where older LeRobot's
+## `lerobot-calibrate` wrote them (LeRobot 0.5 on writes #SO101_LEROBOT_FOLDER).
 SO101_CALIBRATION_DIR = (
     pathlib.Path.home() / ".cache" / "huggingface" / "lerobot" / "calibration" / "robots" / "so101_follower"
 )
+## The folder beside #SO101_CALIBRATION_DIR where `lerobot-calibrate --robot.type=so101_follower` writes from LeRobot
+## 0.5 on (the `[so101]` extra's LeRobot), which files the SO-100 and SO-101 followers under one robot, `so_follower`.
+SO101_LEROBOT_FOLDER = "so_follower"
 
 _log = logging.getLogger(__name__)
 
@@ -343,14 +347,29 @@ def so101_robot(files: list[str], embodiment: str) -> Robot:
     return dataclasses.replace(found, roles=roles, embodiment=embodiment, calibration_files=paths)
 
 
-def so101_calibration_files() -> list[str]:
-    """The calibration files `lerobot-calibrate` wrote for SO-101 followers on this box.
+def so101_calibration_dirs() -> tuple[pathlib.Path, ...]:
+    """The folders SO-101 follower calibration files are found in.
 
-    @return Their paths, sorted; empty when there is none.
+    LeRobot's own (`so_follower/`) first, then the wizard's, which older LeRobot wrote to as well.
+
+    @return #SO101_LEROBOT_FOLDER beside #SO101_CALIBRATION_DIR, then #SO101_CALIBRATION_DIR.
     """
-    if not SO101_CALIBRATION_DIR.is_dir():
-        return []
-    return sorted(str(path) for path in SO101_CALIBRATION_DIR.glob("*.json"))
+    return (SO101_CALIBRATION_DIR.parent / SO101_LEROBOT_FOLDER, SO101_CALIBRATION_DIR)
+
+
+def so101_calibration_files() -> list[str]:
+    """The calibration files `lerobot-calibrate` or the wizard wrote for SO-101 followers on this box.
+
+    Every folder of so101_calibration_dirs() is read.
+
+    @return Their paths, sorted, each once (a link from one folder to the other counts once); empty when there is none.
+    """
+    found: dict[pathlib.Path, str] = {}
+    for folder in so101_calibration_dirs():
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.json")):
+                found.setdefault(path.resolve(), str(path))
+    return sorted(found.values())
 
 
 def so101_matches(files: list[str], adapters: list[dict[str, Any]]) -> dict[str, list[str]]:

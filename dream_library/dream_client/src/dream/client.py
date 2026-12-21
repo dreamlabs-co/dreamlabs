@@ -19,11 +19,15 @@ must carry `action.<part>` rows for every action part. The two forms cannot be c
 of a spec is a dict, a config's are spans and video keys), so one key carries either; the client reads
 it once, when it is constructed. A config with `parts` names a body whose fine-tune reads and answers the
 slots its plan trains (`shared.datasets.conversion`): the caller still sends and gets the body's own parts,
-and the client converts each way.
+and the client converts each way. A body whose plan trains gripper poses computed from its joints through its URDF
+(`shared.datasets.kinematics`) needs that file (`DreamClient.policy()`'s `urdf`): the client computes the same poses
+from each observation's joints.
 """
 
 import dataclasses
+import hashlib
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -33,7 +37,7 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from shared.datasets import conversion, embodiments
+from shared.datasets import conversion, embodiments, kinematics
 
 from dream import client_ik, credentials, datasets, pacing, seam_join, slow_network, smoothing
 from dream.errors import (
@@ -66,6 +70,9 @@ _PACING_KEYS = ("execution_horizon", "action_hz", "sync_above_ms")
 
 ## Config keys the client reads for the request or the checks; DreamAPI carries no other config.
 _SESSION_KEYS = ("checkpoint", "embodiment", "robot")
+
+## A gripper pose key a model trained on poses computed from the joints answers (#_untrained_poses).
+_POSE_KEY = re.compile(r"action\.(left|right)_eef_(xyz|rot6)")
 
 ## The config key that names the robot the model runs on (#ROBOTS); the client sends it on every request as the
 ## observation's #_EMBODIMENT_KEY.
@@ -106,11 +113,16 @@ _OK = "DA-0000"
 _OK_NEW_SESSION = "DA-0001"
 _UNAUTHORIZED = "DA-1000"
 _BAD_REQUEST = "DA-4000"
-## The `DA-1000` reason for a key its account's monthly budget cap paused; the key itself is fine.
-_OVER_CAP = "over_cap"
+## The `DA-1000` reason for a key the site did not issue; the gateway's detail is the start of the key's hash.
+_UNKNOWN_KEY = "unknown_key"
 
-## The `DA-1000` reason for a key its account's prepaid credits paused because they ran out; the key itself is fine.
-_NO_CREDITS = "no_credits"
+## What happened to a key the gateway refused for these `DA-1000` reasons, whose detail is the key's name alone (or
+## the start of its hash): the `Why:` line says it (_paused_key_why()).
+_KEY_PAUSED = {
+    "disabled": "was switched off",
+    "no_credits": "is paused because the account's credits ran out",
+    "over_cap": "is paused because the account passed its monthly spending cap",
+}
 ## The bad request's reason for a checkpoint the key may not run.
 _UNKNOWN_CHECKPOINT = "unknown_checkpoint"
 ## The bad request's reason for a library the gateway refuses by the version it names
@@ -200,6 +212,7 @@ class PolicyClient:
         kinematics: Mapping[str, seam_join.Kinematics] | None = None,
         ik: Any = None,
         model: Model | None = None,
+        urdf: bytes | None = None,
     ) -> None:
         """Binds the connection settings, the checkpoint and the pacing; no request is sent.
 
@@ -222,6 +235,8 @@ class PolicyClient:
         @param ik Client-side IK for an EEF checkpoint (`dream.client_ik`): `{"arm", "head"}`, or None for none.
         @param model The platform's record of the checkpoint (`dream.models`), which `ik` needs: what the model was
             trained on decides how the client sends the arm. None without `ik`.
+        @param urdf The robot's URDF file, for a fine-tune whose plan trains gripper poses computed from the joints
+            through it (`DreamClient.policy()`'s `urdf`); None for every other model.
         @throws DreamConfigError `checkpoint` is missing or not a non-empty string, the config carries
             a key the request has no field for, `robot` is not `"yam"` or `"other_embodiment"`, `strict` is on and the
             embodiment block is a malformed spec or an embodiment config that is not valid, or `ik` is not one the
@@ -272,7 +287,9 @@ class PolicyClient:
         self._embodiment: dict[str, Any] | None = config.get("embodiment")
         # A fine-tune of a body with `parts` reads and answers the slots its plan trains; the client converts both
         # ways, whatever `strict` says, so the caller sends and gets the body's own parts.
-        self._body = _planned(self._embodiment)
+        self._body = _planned(self._embodiment, urdf is not None)
+        ## Each side to its arm's chain, when the plan trains poses computed from the joints (#_chains); else None.
+        self._chains = None if urdf is None else _chains(self._body, urdf)
         if self._body is not None and ik is not None:
             raise DreamConfigError(
                 "config key 'ik' runs a model that answers hand poses on another arm; a fine-tune of a robot whose "
@@ -280,7 +297,7 @@ class PolicyClient:
             )
         self._checks: _Checks | None = None
         if strict and "embodiment" in config:
-            self._checks = _compile_checks(self._embodiment)
+            self._checks = _compile_checks(self._embodiment, urdf is not None)
         # Client-side IK for an EEF checkpoint (dream.client_ik): the tool poses out, the joints back. Built and
         # compiled here, so the first get_action() does not pay for it.
         self._ik = None
@@ -316,7 +333,16 @@ class PolicyClient:
         fence = self._ik.fence if self._ik is not None and (self._ik.reach or self._ik.region) else None
         # The hands' and the torso's chunks under `per_key` (an EEF fine-tune's answer) are joined too, except with
         # IK, whose solve reads them as the model answered.
-        self._smoother = smoothing.SeamSmoother(action_hz, kinematics, pose_keys, fence, parts=self._ik is None)
+        # Keep seam_join.RAMP_ROWS (16) at the default execution_horizon (30+), and scale it proportionally when
+        # execution_horizon is tightened so the next chunk install never cuts the seam blend off early.
+        ramp_rows = (
+            seam_join.RAMP_ROWS
+            if execution_horizon >= pacing.EXECUTION_HORIZON
+            else max(4, min(seam_join.RAMP_ROWS, execution_horizon // 2))
+        )
+        self._smoother = smoothing.SeamSmoother(
+            action_hz, kinematics, pose_keys, fence, parts=self._ik is None, ramp_rows=ramp_rows
+        )
         # Execution horizon, row rate and the sync/async switch (dream.pacing): what the caller's loop asks before
         # every request, and how many rows each reply carries.
         self._pacer = pacing.Pacer(execution_horizon, action_hz, sync_above_ms)
@@ -450,7 +476,7 @@ class PolicyClient:
             own = sent
             if self._body is not None:
                 # Checked in the body's own parts, sent in the slots its fine-tune reads.
-                sent = _to_model(self._body, sent)
+                sent = _to_model(self._body, sent, self._chains)
             sent_s = time.perf_counter()
             try:
                 # The wire is schema-agnostic, so this is the one place the reply gets its type.
@@ -459,6 +485,9 @@ class PolicyClient:
                 # The episode restarted server-side: the plan the arms were on is gone with it.
                 self._smoother.reset()
                 raise
+            if self._body is not None:
+                # Before the shape checks, whose line would name the wrong cause (#_refuse_untrained_poses).
+                _refuse_untrained_poses(self._body, action)
             if self._checks is not None:
                 # Checked before returning: a mis-shaped action that reaches the control loop
                 # is one that reaches hardware.
@@ -756,8 +785,23 @@ class PolicyClient:
                 "the episode restarted server-side" + (f". {why}" if why else ""),
                 code=code,
                 reason=_text(status.get("reason")),
+                detail=why
+                or f"inference session {sent} was replaced by {returned}; the episode restarted server-side",
             )
         raise _error_for(status, f"{self.scheme}://{self.host}:{self.port}", self._checkpoint)
+
+
+def _paused_key_why(ref: str, what: str) -> str:
+    """The `Why:` line of a key refused `disabled`, `no_credits` or `over_cap`, whose gateway detail is the key alone.
+
+    @param ref The gateway's detail: the key's name as Python writes a string (`'lab-yam-1'`), or, for a key with no
+        name, the first 8 characters of its hash.
+    @param what What happened to the key, from #_KEY_PAUSED.
+    @return E.g. "your key 'lab-yam-1' was switched off", or, with no name, the same with the fingerprint after it.
+    """
+    if ref[:1] in ("'", '"'):
+        return f"your key {ref} {what}"
+    return f"your key {what}; support can look it up by its fingerprint {ref}"
 
 
 def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamError:
@@ -765,9 +809,9 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
 
     @param status The envelope: `code`, `name`, `reason`, `retryable`, `retry_after_s`, `detail`.
     @param called The gateway URL the request went to; a refused key names it and where it came from, then says
-        the key may be from another site (`credentials.KEY_PER_SITE`), or, refused `over_cap`, that the account's
-        monthly budget cap paused it and how to raise it (`credentials.OVER_CAP`), or, refused `no_credits`, that the
-        account's credits ran out and how to add more (`credentials.NO_CREDITS`).
+        what to do for its reason (`credentials.KEY_FIXES`: a key from another site for `unknown_key`, the budget cap
+        for `over_cap`, the model for `not_entitled`, and so on). The `Fix:` line names the URL again only when the
+        refusal is about the key (`credentials.NAMES_SITE`).
     @param checkpoint The model the request named; an unknown one is named, with where the valid ids are listed.
     @return The exception to raise; a library the gateway refused as outdated carries the command that installs the
         current one from the platform the credentials name.
@@ -783,20 +827,34 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
         message += f": {detail}"
     if code == _UNAUTHORIZED:
         where = credentials.describe_url(called)
-        if reason == _OVER_CAP:
-            return DreamAuthError(f"{message}; called {where}; {credentials.OVER_CAP}", code=code, reason=reason)
-        if reason == _NO_CREDITS:
-            return DreamAuthError(f"{message}; called {where}; {credentials.NO_CREDITS}", code=code, reason=reason)
-        return DreamAuthError(f"{message}; called {where}; {credentials.KEY_PER_SITE}", code=code, reason=reason)
+        fix = credentials.KEY_FIXES.get(reason or "", credentials.KEY_PER_SITE)
+        names_site = reason is None or reason not in credentials.KEY_FIXES or reason in credentials.NAMES_SITE
+        if reason == _UNKNOWN_KEY and detail:
+            # The gateway names an unknown key only by the start of its hash, which means nothing on its own.
+            detail = (
+                f"no API key on this site matches the one sent; support can look it up by its fingerprint {detail}"
+            )
+        elif reason in _KEY_PAUSED and detail:
+            detail = _paused_key_why(detail, _KEY_PAUSED[reason])
+        return DreamAuthError(
+            f"{message}; called {where}; {fix}",
+            code=code,
+            reason=reason,
+            detail=detail,
+            hint=f"{fix}; this call went to {where}" if names_site else fix,
+        )
     if code == _BAD_REQUEST:
+        hint = ""
         if reason == _UNKNOWN_CHECKPOINT:
-            message += (
-                f"; checkpoint {checkpoint!r} is not a model your key may run: use an id from the Models page or "
+            hint = (
+                f"checkpoint {checkpoint!r} is not a model your key may run: use an id from the Models page or "
                 "DreamClient().get_models() (GET /v1/models)"
             )
         elif reason == _CLIENT_OUTDATED:
-            message += f"; {datasets._install_hint()}"
-        return DreamBadRequest(message, code=code, reason=reason)
+            hint = datasets._install_hint()
+        return DreamBadRequest(
+            f"{message}; {hint}" if hint else message, code=code, reason=reason, detail=detail, hint=hint
+        )
     retry_after = status.get("retry_after_s")
     return DreamServerError(
         message,
@@ -804,6 +862,8 @@ def _error_for(status: dict[str, Any], called: str, checkpoint: str) -> DreamErr
         reason=reason,
         retryable=bool(status.get("retryable", False)),
         retry_after_s=float(retry_after) if isinstance(retry_after, (int, float)) else None,
+        detail=detail,
+        hint="",
     )
 
 
@@ -862,18 +922,19 @@ def _whole_ms(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _compile_checks(embodiment: Any) -> _Checks | None:
+def _compile_checks(embodiment: Any, poses_from_urdf: bool = False) -> _Checks | None:
     """The checks strict mode runs, from either form of the `embodiment` block; read once, at construction.
 
     A block #_is_embodiment_config accepts is parsed as the embodiment config it is (#_config_checks); any other block
     is a shape spec and is validated as one, exactly as before the config form existed.
 
     @param embodiment The value of `config["embodiment"]`.
+    @param poses_from_urdf Read a config's plan with its gripper poses computed from the joints (#_parse).
     @return The #_Checks, or None for an empty spec (`{}`), which declares nothing and so checks nothing.
     @throws DreamConfigError The block is a malformed spec, or an embodiment config the parser refuses.
     """
     if _is_embodiment_config(embodiment):
-        return _config_checks(embodiment)
+        return _config_checks(embodiment, poses_from_urdf)
     _validate_embodiment(embodiment)
     if not embodiment:
         return None
@@ -905,7 +966,7 @@ def _is_embodiment_config(block: Any) -> bool:
     return False
 
 
-def _config_checks(config: dict[str, Any]) -> _Checks:
+def _config_checks(config: dict[str, Any], poses_from_urdf: bool = False) -> _Checks:
     """The checks of an embodiment config: its parts and roles, named the way the model reads them.
 
     Each `state.<part>` must be an array as wide as the part's span, each `video.<role>` a frame window, and the
@@ -914,10 +975,11 @@ def _config_checks(config: dict[str, Any]) -> _Checks:
     reads the body, not what travels on the wire, so it adds no check; a body's EEF parts travel like any other part.
 
     @param config The block, an embodiment config (the parser is `shared.datasets.embodiments`).
+    @param poses_from_urdf Read the plan with its gripper poses computed from the joints (#_parse).
     @return The #_Checks.
     @throws DreamConfigError The parser refuses the config; the message carries its one line.
     """
-    body = _parse(config)
+    body = _parse(config, poses_from_urdf)
     observation: dict[str, dict[str, Any]] = {}
     for part, (start, end) in body.state.items():
         observation[f"state.{part}"] = {"shape": [end - start]}
@@ -935,15 +997,17 @@ def _config_checks(config: dict[str, Any]) -> _Checks:
     )
 
 
-def _parse(config: dict[str, Any]) -> embodiments.Embodiment:
+def _parse(config: dict[str, Any], poses_from_urdf: bool = False) -> embodiments.Embodiment:
     """An `embodiment` block #_is_embodiment_config accepts, parsed.
 
     @param config The block.
+    @param poses_from_urdf Whether a body with a URDF and joint actions plans its gripper poses computed from the
+        joints, as the data service planned the dataset its fine-tune trained on (`embodiments.parse`).
     @return The parsed body.
     @throws DreamConfigError The parser refuses the config; the message carries its one line.
     """
     try:
-        return embodiments.parse(config)
+        return embodiments.parse(config, poses_from_urdf)
     except (embodiments.EmbodimentInvalidError, TypeError) as error:
         # The parser reads JSON, whose keys are strings; a Python dict keyed by anything else fails its name match.
         why = error if isinstance(error, embodiments.EmbodimentInvalidError) else "part names and roles must be str"
@@ -953,17 +1017,49 @@ def _parse(config: dict[str, Any]) -> embodiments.Embodiment:
         ) from None
 
 
-def _planned(embodiment: Any) -> embodiments.Embodiment | None:
+def _planned(embodiment: Any, poses_from_urdf: bool = False) -> embodiments.Embodiment | None:
     """The body an `embodiment` block names when it is a config with `parts`, whose fine-tune reads its plan; else
     None.
 
     @param embodiment The value of `config["embodiment"]`.
+    @param poses_from_urdf Read the plan with its gripper poses computed from the joints (#_parse).
     @return The parsed body, with its plan, or None.
     @throws DreamConfigError The config is not valid (#_parse).
     """
     if not _is_embodiment_config(embodiment) or "parts" not in embodiment:
         return None
-    return _parse(embodiment)
+    return _parse(embodiment, poses_from_urdf)
+
+
+def _chains(body: embodiments.Embodiment | None, urdf: bytes) -> dict[str, kinematics.Chain]:
+    """Each arm's chain in the URDF a fine-tune's plan computed its gripper poses through.
+
+    @param body The body #_planned read with its poses computed from the joints, or None.
+    @param urdf The URDF file's bytes.
+    @return Each side to its arm's chain (`shared.datasets.kinematics.body_chains`).
+    @throws DreamConfigError There is no embodiment config with parts, it names no URDF or another file (by SHA-256),
+        its plan computes no pose from the joints, or the file's chains cannot be computed.
+    """
+    if body is None or body.urdf is None:
+        raise DreamConfigError(
+            "config key 'urdf' needs config key 'embodiment' to be the embodiment config, with parts and urdf, of the "
+            "robot the model was fine-tuned on"
+        )
+    found = hashlib.sha256(urdf).hexdigest()
+    if found != body.urdf.sha256:
+        raise DreamConfigError(
+            f"config key 'urdf' is a file with SHA-256 {found}; the embodiment config names {body.urdf.sha256}"
+        )
+    assert body.plan is not None  # a body with a URDF has parts
+    if not any(slot.derived for slot in body.plan.state):
+        raise DreamConfigError(
+            "config key 'urdf' is for a model trained on gripper poses computed from the joints, and this body's "
+            "plan computes none: its actions are not joint targets, or it lacks an arm or gripper on a side"
+        )
+    try:
+        return kinematics.body_chains(body, urdf.decode())
+    except (kinematics.ChainError, UnicodeDecodeError) as error:
+        raise DreamConfigError(f"config key 'urdf': {error}") from None
 
 
 def _one_arm(embodiment: Any) -> _OneArm | None:
@@ -1035,19 +1131,26 @@ def _hold_grip(packed: dict[str, npt.NDArray[np.float64]], action: dict[str, Any
     return out
 
 
-def _to_model(body: embodiments.Embodiment, observation: dict[str, Any]) -> dict[str, Any]:
+def _to_model(
+    body: embodiments.Embodiment,
+    observation: dict[str, Any],
+    chains: dict[str, kinematics.Chain] | None = None,
+) -> dict[str, Any]:
     """The observation as a fine-tune of `body` reads it: each of the body's state parts replaced by the slots its
-    plan trains (`shared.datasets.conversion.to_trained`), a part it records but does not train left out; every other
-    key as given.
+    plan trains (`shared.datasets.conversion.to_trained`), a part it records but does not train left out, and each
+    gripper pose the plan computes from an arm's joints computed from the observed joints; every other key as given.
 
     @param body The parsed body, with its plan.
     @param observation The caller's observation, keyed by the body's own parts.
+    @param chains Each side to its arm's chain (#_chains), when the plan computes poses from the joints; else None.
     @return The observation to send.
     @throws DreamObservationError A part the plan reads is missing or not as many numbers as its span, or a rotation
         part's value is not a rotation.
     """
     try:
-        slots = conversion.to_trained(body, "state", _state_parts(body, observation))
+        parts = _state_parts(body, observation)
+        derived = None if chains is None else kinematics.derived_slots(body, "state", chains, parts)
+        slots = conversion.to_trained(body, "state", parts, derived)
     except conversion.NotARotationError as error:
         raise DreamObservationError(f"observation state {error}") from None
     own = {f"state.{part}" for part in body.state}
@@ -1089,7 +1192,8 @@ def _to_body(body: embodiments.Embodiment, observation: dict[str, Any], action: 
     @param action The model's action dict.
     @return A shallow copy of `action` with `per_key` converted.
     @throws DreamActionError `per_key` is not a dict, lacks a slot the plan trains or holds one that is not rows of its
-        width, or a 6D answer has a vector of length zero.
+        width, a 6D answer has a vector of length zero, or the body has a URDF and the reply carries gripper poses its
+        plan does not train (#_untrained_poses).
     """
     assert body.plan is not None
     per_key = action.get(_PER_KEY)
@@ -1103,6 +1207,7 @@ def _to_body(body: embodiments.Embodiment, observation: dict[str, Any], action: 
             slots[slot.name] = rows.reshape(len(rows), slot.width)
         except (KeyError, TypeError, ValueError):
             raise DreamActionError(f"action '{_PER_KEY}' entry '{key}' is not rows of {slot.width} numbers") from None
+    _refuse_untrained_poses(body, action)
     try:
         parts = conversion.from_targets(
             body, _state_parts(body, observation), conversion.from_trained(body, "action", slots)
@@ -1112,6 +1217,40 @@ def _to_body(body: embodiments.Embodiment, observation: dict[str, Any], action: 
     converted = {key: value for key, value in per_key.items() if key.removeprefix("action.") not in slots}
     converted.update({f"action.{part}": rows.tolist() for part, rows in parts.items()})
     return {**action, _PER_KEY: converted}
+
+
+def _refuse_untrained_poses(body: embodiments.Embodiment, action: Any) -> None:
+    """Refuses a reply carrying gripper poses the plan of a body with a URDF does not train (#_untrained_poses).
+
+    @param body The parsed body, with its plan.
+    @param action The model's action dict, or whatever the reply carried.
+    @throws DreamActionError There are such poses: the model needs the robot's URDF as config key `urdf`.
+    """
+    per_key = action.get(_PER_KEY) if isinstance(action, dict) else None
+    untrained = _untrained_poses(body, per_key) if isinstance(per_key, dict) else []
+    if untrained:
+        raise DreamActionError(
+            f"action '{_PER_KEY}' carries {untrained}, gripper poses this robot's plan does not train: the model was "
+            "trained on poses computed from the joints through the robot's URDF, so it read a state without them; "
+            "pass the URDF's path as config key 'urdf'"
+        )
+
+
+def _untrained_poses(body: embodiments.Embodiment, per_key: dict[str, Any]) -> list[str]:
+    """The gripper pose keys a reply carries that the plan of a body with a URDF does not train.
+
+    A model trained on poses computed from the joints answers `action.<side>_eef_xyz` and `action.<side>_eef_rot6`;
+    served without `urdf`, the plan has no such slots, so the model was sent a state it never saw.
+
+    @param body The parsed body, with its plan.
+    @param per_key The reply's `per_key`.
+    @return The keys, sorted; empty for a body without a URDF, or when every pose key is a slot of the plan.
+    """
+    assert body.plan is not None
+    if body.urdf is None:
+        return []
+    trained = {f"action.{slot.name}" for slot in body.plan.action}
+    return sorted(key for key in per_key if _POSE_KEY.fullmatch(str(key)) and key not in trained)
 
 
 def _validate_embodiment(embodiment: Any) -> None:

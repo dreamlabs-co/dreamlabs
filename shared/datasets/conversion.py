@@ -19,6 +19,11 @@ to_targets() makes the targets from a recording, before to_trained(), and from_t
 targets back into changes, after from_trained(), the first from the observed state and each later one from the target
 before it.
 
+A derived slot (`embodiments.Slot.derived`: a gripper pose computed from the arm's joints through the body's URDF,
+`shared.datasets.kinematics`) is not one of the robot's parts: to_trained() takes its rows from the caller, which
+computed them, and from_trained(), to_targets() and from_targets() leave it out, so the robot reads and sends its
+joints alone.
+
 A rotation comes back in one form of each format: a unit quaternion with w at least 0; Euler angles in [-pi, pi] with
 the middle one in [-pi/2, pi/2] (degrees alike); a rotation vector of angle in [0, pi]; 6D and matrices orthonormal.
 A value recorded in that form comes back as it was, up to float error; any other form comes back as the same rotation
@@ -46,18 +51,29 @@ class NotARotationError(ValueError):
     """A rotation's value that names no rotation; `str(error)` names the part or slot and says why."""
 
 
-def to_trained(body: embodiments.Embodiment, vector: str, parts: Mapping[str, Floats]) -> dict[str, Floats]:
+def to_trained(
+    body: embodiments.Embodiment,
+    vector: str,
+    parts: Mapping[str, Floats],
+    derived: Mapping[str, Floats] | None = None,
+) -> dict[str, Floats]:
     """One vector's parts as the plan trains them, slot by slot.
 
     @param body The parsed embodiment; it must have a plan.
     @param vector `state` or `action`.
     @param parts Each part of `vector` the plan trains to its rows, `(rows, part width)`; any other part is ignored.
+    @param derived Each derived slot of `vector` (`embodiments.Slot.derived`) to its rows, `(rows, slot width)`, as
+        the caller computed them; needed only when the plan has one.
     @return Each slot name to its rows, `(rows, slot width)` float64, in slot order.
     @throws NotARotationError When a rotation part's value is not a rotation.
+    @throws KeyError When the plan has a derived slot `derived` does not give.
     """
     assert body.plan is not None and body.parts is not None  # the caller converts only a body with parts
     out: dict[str, Floats] = {}
     for slot in body.plan.state if vector == "state" else body.plan.action:
+        if slot.derived:
+            out[slot.name] = np.asarray((derived or {})[slot.name], dtype=np.float64)
+            continue
         answer = body.parts[vector][slot.part]
         values = np.asarray(parts[slot.part], dtype=np.float64)  # (rows, part width)
         if answer.kind == "rotation":
@@ -84,8 +100,8 @@ def from_trained(body: embodiments.Embodiment, vector: str, slots: Mapping[str, 
     assert body.plan is not None and body.parts is not None
     out: dict[str, Floats] = {}
     for slot in body.plan.state if vector == "state" else body.plan.action:
-        if slot.part in out:
-            continue  # a gripper the state trains twice holds one value in both slots
+        if slot.part in out or slot.derived:
+            continue  # a gripper the state trains twice holds one value in both slots; a derived pose is no part
         answer = body.parts[vector][slot.part]
         values = np.asarray(slots[slot.name], dtype=np.float64)  # (rows, slot width)
         if answer.kind == "rotation":
@@ -113,7 +129,7 @@ def to_targets(
     sources = {slot.name: slot.part for slot in body.plan.state}
     out = {part: np.asarray(values, dtype=np.float64) for part, values in action.items()}
     for slot in body.plan.action:
-        if body.parts["action"][slot.part].delta:
+        if body.parts["action"][slot.part].delta and not slot.derived:
             # The parser checked the state trains a part under this slot's name at its width.
             out[slot.part] = np.asarray(state[sources[slot.name]], dtype=np.float64) + out[slot.part]  # (rows, width)
     return out
@@ -136,7 +152,7 @@ def from_targets(
     sources = {slot.name: slot.part for slot in body.plan.state}
     out = {part: np.asarray(values, dtype=np.float64) for part, values in action.items()}
     for slot in body.plan.action:
-        if body.parts["action"][slot.part].delta:
+        if body.parts["action"][slot.part].delta and not slot.derived:
             targets = out[slot.part]  # (steps, width)
             observed = np.asarray(state[sources[slot.name]], dtype=np.float64)  # (1, width)
             before = np.concatenate([observed, targets[: len(targets) - 1]])  # (steps, width)

@@ -509,7 +509,7 @@ working.
 | `DreamAuthError` | `DreamServerError` | `DA-1000 UNAUTHORIZED`; never retried |
 | `DreamDatasetError` (`dream.errors` only) | `ValueError` | `dream.datasets`: the local checks refused the dataset before anything was sent; the message is the one line `validate_dataset` reports |
 | `DreamUploadError` (`dream.errors` only) | `RuntimeError` | `dream.datasets`: the dataset zip could not be written, the transfer did not finish, or the service refused the completion (the upload did not arrive at the declared size); after the registration the dataset is `failed` with the same line and its name is free again |
-| `DreamSessionExpired` | `DreamServerError` | `DA-0001 OK_NEW_SESSION` with a `reason` other than `new` on a live session: DreamAPI replaced the session mid-episode (`expired`, `unknown`, `serve_died`). The new session is already adopted; the action that came with it is not returned |
+| `DreamSessionExpired` | `DreamServerError` | `DA-0001 OK_NEW_SESSION` with a `reason` other than `new` on a live session: DreamAPI replaced the session mid-episode (`expired`, `unknown_session`, `serve_died`; `unknown` from a gateway before the rename). The new session is already adopted; the action that came with it is not returned |
 
 One more type is a warning, not an error, and is never raised: `dream.DreamSlowNetworkWarning` (a `UserWarning`, not a `DreamError`), issued by `get_action` when the round trips stay slow (*Slow-network warning* above).
 

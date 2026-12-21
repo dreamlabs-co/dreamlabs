@@ -94,6 +94,7 @@ class SeamSmoother:
         pose_keys: Mapping[str, str] = ARM_POSE_KEYS,
         fence: Callable[[str, npt.NDArray[np.float64]], npt.NDArray[np.float64]] | None = None,
         parts: bool = True,
+        ramp_rows: int = seam_join.RAMP_ROWS,
     ) -> None:
         """No chunk is known yet, so the first chunk is filtered only.
 
@@ -107,12 +108,15 @@ class SeamSmoother:
             as the previous chunk, since the join carries the old motion on into the new chunk.
         @param parts Join the end-effector and torso chunks of the reply's `per_key` too (#EEF_SIDES,
             #PART_POSE_KEYS); off where the client builds the joint chunks from them itself (`dream.client_ik`).
+        @param ramp_rows Seam blend length in rows; defaults to `seam_join.RAMP_ROWS` and shrinks when
+            `execution_horizon` is tightened below 30.
         """
         self._action_hz = action_hz
         self._kinematics = dict(kinematics or {})
         self._pose_keys = dict(pose_keys)
         self._fence = fence
         self._parts = parts
+        self._ramp_rows = max(1, int(ramp_rows))
         # The chunk last handed to the caller, per chunk key: the plan the arm follows until the next one lands.
         self._previous: dict[str, npt.NDArray[np.float64]] = {}
 
@@ -290,7 +294,15 @@ class SeamSmoother:
             # No plan the arm is on, so no commanded motion to continue: the loop's own start ramp, from the measured
             # pose, is what joins the first chunk of a run, and an arm off its plan is not where any row put it.
             return filter_from(chunk, 0)
-        return join_from(previous, anchor, chunk, rtt_s * self._action_hz, joint_count, self._kinematics.get(key))
+        return join_from(
+            previous,
+            anchor,
+            chunk,
+            rtt_s * self._action_hz,
+            joint_count,
+            self._kinematics.get(key),
+            ramp_rows=self._ramp_rows,
+        )
 
     def _smooth_parts(
         self,
@@ -371,7 +383,7 @@ class SeamSmoother:
         anchor = anchor_row(previous[:, :anchor_columns], pose, commanded, max_offset)
         if anchor is None:
             return filter_from(chunk, 0)
-        return join_from(previous, anchor, chunk, rtt_s * self._action_hz, chunk.shape[1])
+        return join_from(previous, anchor, chunk, rtt_s * self._action_hz, chunk.shape[1], ramp_rows=self._ramp_rows)
 
 
 def join_from(
@@ -381,6 +393,8 @@ def join_from(
     rows_in_flight: float,
     columns: int,
     kinematics: seam_join.Kinematics | None = None,
+    *,
+    ramp_rows: int = seam_join.RAMP_ROWS,
 ) -> npt.NDArray[np.float64]:
     """The chunk filtered from its clock row and its first `columns` joined onto the previous plan's motion there.
 
@@ -390,11 +404,12 @@ def join_from(
     @param rows_in_flight The round trip in rows.
     @param columns The leading columns joined.
     @param kinematics The arm's kinematics, to join its joints in end-effector space, or None.
+    @param ramp_rows Seam blend length in rows; defaults to `seam_join.RAMP_ROWS`.
     @return `[rows, columns or more]`.
     """
     clock, old_rows, times = old_motion(previous[:, :columns], anchor, rows_in_flight)
     plan = filter_from(chunk, clock)
-    count = min(seam_join.RAMP_ROWS, chunk.shape[0] - 1 - clock)
+    count = min(ramp_rows, chunk.shape[0] - 1 - clock)
     if count < 1:
         return plan
     window = plan[clock : clock + count + 1, :columns]

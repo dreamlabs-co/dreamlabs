@@ -1397,7 +1397,8 @@ def test_the_whole_way_over_the_routes_on_a_clean_station(
         assert fresh["powered"] is True and fresh["motion"]["state"] == "done"
         assert "click Turn off motors first" in st.call("POST", "/api/robot", {"body": "yam"})[1]["error"]
         assert st.call("POST", "/api/motion/release", {})[1]["powered"] is False
-        assert st.call("POST", "/api/exit")[0] == 200 and st.server.done.is_set()
+        # The route replies before it sets `done`, so wait for the flag rather than read it once.
+        assert st.call("POST", "/api/exit")[0] == 200 and st.server.done.wait(5.0)
     loaded = config.load(target)
     np.testing.assert_allclose(loaded.follower_l.home, HOME["left"], atol=1e-4)
     assert loaded.follower_l.can_channel == "can_follower_l" and saved["robot"]["embodiment"] == "yam"
@@ -3077,6 +3078,29 @@ def test_the_reach_area_step_reads_its_area_and_skip_asks_first_then_tells_the_s
     assert skipped["requests"][-1]["body"] == {"on": False} and skipped["ids"]["reachErr"]["text"] == ""
 
 
+def test_setup_prints_each_socketcan_info_line_once_and_every_warning(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page opens a bus per CAN arm every second and python-can says "Created a socket" for each, which filled the
+    terminal `dreamcli setup` runs in."""
+    socketcan = pytest.importorskip("can.interfaces.socketcan.socketcan")
+    assert socketcan.log.name == setup_wizard.SOCKETCAN_LOGGER
+    monkeypatch.setattr(socketcan.log, "filters", [])
+
+    def no_credentials() -> None:
+        raise dream.DreamConfigError("no credentials in this test")
+
+    monkeypatch.setattr(setup_wizard.credentials, "load", no_credentials)
+    assert setup_wizard.main(tmp_path / "station.yaml", port=0, browser=False, out=io.StringIO()) == 1
+    caplog.set_level(logging.INFO)
+    for _ in range(3):
+        socketcan.log.info("Created a socket")
+        socketcan.log.error("Could not access SocketCAN device %s (%s)", "can0", "no such device")
+    lines = [record.getMessage() for record in caplog.records if record.name == setup_wizard.SOCKETCAN_LOGGER]
+    assert lines.count("Created a socket") == 1
+    assert lines.count("Could not access SocketCAN device can0 (no such device)") == 3
+
+
 def test_setup_stops_without_a_key_naming_the_credentials_file(
     credentials_path: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
@@ -3870,3 +3894,33 @@ def test_one_so101_arm_lists_only_its_own_wrist_and_a_saved_one_arm_file_opens_o
     assert "head" in right and "wrist_r" in right and "wrist_l" not in right
     assert "head" in left and "wrist_l" in left and "wrist_r" not in left
     assert all(name in both for name in ("head", "wrist_l", "wrist_r"))
+
+
+def test_the_so101_calibration_files_come_from_lerobot_0_5s_folder_and_the_older_one(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LeRobot's `lerobot-calibrate --robot.type=so101_follower` (0.5 on) writes under `robots/so_follower/`, not
+    `robots/so101_follower/`: the wizard listed none of its files and a new user looped on "no file listed". Both
+    folders are listed now, a file linked from one into the other once, and no folder at all lists nothing."""
+    robots_dir = tmp_path / "calibration" / "robots"
+    monkeypatch.setattr(setup_session, "SO101_CALIBRATION_DIR", robots_dir / "so101_follower")
+    assert setup_session.so101_calibration_files() == []
+
+    new, old = robots_dir / "so_follower", robots_dir / "so101_follower"
+    new.mkdir(parents=True)
+    old.mkdir()
+    (new / "arm.json").write_text("{}", encoding="utf-8")
+    (old / "left_5B79016327.json").write_text("{}", encoding="utf-8")
+    (old / "linked.json").symlink_to(new / "arm.json")
+
+    assert setup_session.so101_calibration_files() == [str(old / "left_5B79016327.json"), str(new / "arm.json")]
+    assert setup_session.so101_calibration_dirs() == (new, old)
+
+
+def test_the_page_says_both_folders_it_looked_in(
+    served: tuple[setup_wizard.SetupServer, str], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(setup_session, "SO101_CALIBRATION_DIR", tmp_path / "robots" / "so101_follower")
+    server, _ = served
+    looked = server.state()["so101_calibration_dir"]
+    assert "so_follower" in looked and "so101_follower" in looked and " and " in looked

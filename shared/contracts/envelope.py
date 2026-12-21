@@ -36,7 +36,10 @@ class NewSessionReason(enum.StrEnum):
 
     NEW = "new"
     EXPIRED = "expired"
+    ## The gateway holds no record of the session sent. Answered while `DREAMAPI_UNKNOWN_SESSION_REASON` is off, and by
+    ## a gateway from before it; #UNKNOWN_SESSION is the same answer under the name that says what is unknown.
     UNKNOWN = "unknown"
+    UNKNOWN_SESSION = "unknown_session"
     SERVE_DIED = "serve_died"
 
 
@@ -109,6 +112,12 @@ class GatewayFaultReason(enum.StrEnum):
     SERVICE_UNAVAILABLE = "service_unavailable"
     CONNECTION_TIMED_OUT = "connection_timed_out"
 
+
+## Reasons kept only under a former name, for an answer from a gateway with the switch that renamed them off: the
+## gateway, the client and the page still understand them, but the customer error-code page (`docs/scripts/
+## gen_reference.py`) lists only the current name. `unknown` is `unknown_session` (`DREAMAPI_UNKNOWN_SESSION_REASON`,
+## on in every environment since 2026-12-20).
+FORMER_REASONS: frozenset[str] = frozenset({NewSessionReason.UNKNOWN})
 
 ## Any reason value; each member type belongs to exactly one code (see #REASONS_BY_CODE).
 Reason = (
@@ -228,6 +237,12 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         _NEW_EPISODE + " Keep each session's requests less than 10 seconds apart while an episode runs.",
     ),
     NewSessionReason.UNKNOWN: CustomerHelp(
+        "The former name of `unknown_session`, still answered while the gateway's switch for the new name is off: "
+        "the gateway no longer holds the session sent, so it started a new one and the model's memory of the "
+        "episode starts over.",
+        _NEW_EPISODE,
+    ),
+    NewSessionReason.UNKNOWN_SESSION: CustomerHelp(
         "The gateway no longer holds the session sent, so it started a new one and the model's memory of the "
         "episode starts over.",
         _NEW_EPISODE,
@@ -269,7 +284,7 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "Run from a country it is offered in, or contact Dream Labs.",
     ),
     NoCapacityReason.POOL_FULL: CustomerHelp(
-        "Dream-1 is at max capacity right now.",
+        "The model is at max capacity right now.",
         "Wait `retry_after_s` seconds, then send the same request again.",
     ),
     NoCapacityReason.POOL_WARMING: CustomerHelp(
@@ -286,7 +301,7 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
         "Send the same request again.",
     ),
     NoCapacityReason.MAX_SERVES: CustomerHelp(
-        "Dream-1 is at max capacity right now, and no more model servers may start for this checkpoint.",
+        "The model is at max capacity right now, and no more model servers may start for it.",
         "Sending the same request again at once gets the same answer: try again later, or contact Dream Labs about "
         "the limit.",
     ),
@@ -380,6 +395,10 @@ REASON_HELP: dict[Reason, CustomerHelp] = {
 REASON_LINE: dict[Reason, str] = {
     NewSessionReason.EXPIRED: "Things went quiet, so we paused. Park your robot safely and let's pick it back up.",
     NewSessionReason.UNKNOWN: (
+        "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
+        "support@dreamlabs.co or ask on Discord."
+    ),
+    NewSessionReason.UNKNOWN_SESSION: (
         "We lost track of your run. Park your robot safely, then start a new one. For more help, email "
         "support@dreamlabs.co or ask on Discord."
     ),

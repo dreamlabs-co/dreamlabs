@@ -126,7 +126,7 @@ def test_a_bad_key_is_an_auth_error(platform: FakePlatform) -> None:
     with pytest.raises(DreamAuthError) as refused:
         models.list_models(api_key="dl_live_wrong")
     assert f"called {platform.url}" in str(refused.value), "the refusal names the URL it was sent to"
-    assert "keys work only on the site that made them (dev, staging and production are separate)" in str(refused.value)
+    assert "keys work only on the site that made them" in str(refused.value)
 
 
 def test_host_defaults_to_the_platform_url_from_credentials(

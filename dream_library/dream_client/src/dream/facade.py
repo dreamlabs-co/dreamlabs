@@ -486,8 +486,10 @@ class DreamClient:
             poses as `q_r_chunk` and `q_l_chunk`: your arm's joints, then the grip (the docs' "On another arm").
             policy() warns once, never refusing (one `UserWarning` line), when the arm file's tool point is not one
             a person set on the real gripper with `dreamcli tcp`: no record of it, a skipped one, one edited since, or
-            `tcp` at the flange itself. Every key but `checkpoint`, `embodiment` and `robot` is consumed here and
-            never sent.
+            `tcp` at the flange itself. `urdf`, the path of the robot's URDF file, for a fine-tune of a robot
+            registered with `parts` and `urdf` that trained on gripper poses computed from its joints: the client
+            checks the file against the config's SHA-256 and computes the same poses from each observation's
+            joints. Every key but `checkpoint`, `embodiment` and `robot` is consumed here and never sent.
         @throws DreamConfigError `checkpoint` is missing, a key has the wrong type or range, the config carries a key
             the client does not take (`host`, `port` and `scheme` among them: where the model is comes from your
             credentials), the `embodiment` given is not valid, `robot` is not `"yam"` or `"other_embodiment"`, `ik`

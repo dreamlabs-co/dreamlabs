@@ -232,6 +232,9 @@ FILE_HEADER = (
     "# package's defaults. Re-run `dreamcli setup` to change it, or edit it by hand.\n"
 )
 
+## python-can's logger for SocketCAN links, which main() keeps from filling the terminal (#InfoOnce).
+SOCKETCAN_LOGGER: str = "can.interfaces.socketcan.socketcan"
+
 _log = logging.getLogger(__name__)
 
 
@@ -1020,7 +1023,7 @@ class SetupServer:
                 }
                 for path in calibrations
             ],
-            "so101_calibration_dir": _home_short(setup_session.SO101_CALIBRATION_DIR),
+            "so101_calibration_dir": " and ".join(_home_short(d) for d in setup_session.so101_calibration_dirs()),
             "not_answering_help": setup_session.NOT_ANSWERING_HELP,
             "picked": self._picked(),
             "ik_arms": ik_arms,
@@ -2111,6 +2114,28 @@ def _package_text(name: str) -> str:
     return importlib.resources.files("robots").joinpath(name).read_text(encoding="utf-8")
 
 
+class InfoOnce(logging.Filter):
+    """Lets each INFO message of the logger it is on through once, and every warning and error each time."""
+
+    def __init__(self) -> None:
+        """Nothing has been let through yet."""
+        super().__init__()
+        self._seen: set[str] = set()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Whether to print the record.
+
+        @param record The log record.
+        @return False only for an INFO or lower message already let through.
+        """
+        if record.levelno > logging.INFO:
+            return True
+        message = record.getMessage()
+        new = message not in self._seen
+        self._seen.add(message)
+        return new
+
+
 def main(
     config_path: pathlib.Path,
     *,
@@ -2133,6 +2158,8 @@ def main(
         #robots.setup_access.TOKEN_ENV is not a usable token, or it could not bind.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # python-can logs "Created a socket" for every bus it opens, and the page opens one per CAN arm every second.
+    logging.getLogger(SOCKETCAN_LOGGER).addFilter(InfoOnce())
     user_class.IN_SETUP = True  # the page's class loads are checked under station.SAFE_SOURCES
     # Read before the page is served: a malformed file or a missing key stops the command rather than every Save.
     try:

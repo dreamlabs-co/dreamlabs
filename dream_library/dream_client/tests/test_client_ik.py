@@ -823,7 +823,7 @@ def test_ik_without_dreams_ik_installed_is_a_config_error(
     with pytest.raises(
         DreamConfigError,
         match=r"needs dream's IK, which the library ships for Python 3\.11 or newer \(.+\); in a Python 3\.11 or "
-        r"newer environment, install the library: pip install --upgrade dreamlabs$",
+        r"newer environment, install the library: pip install --upgrade dreamlabs\nCode: DreamConfigError$",
     ):
         dream._open_policy({**connection, "ik": {"arm": "metal", "head": "eef"}})
 

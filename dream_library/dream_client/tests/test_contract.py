@@ -594,12 +594,14 @@ def test_an_expired_session_says_the_gateways_idle_limit(
     with pytest.raises(DreamSessionExpired) as info:
         client.get_action(observation)
     assert info.value.reason == "expired"
-    assert str(info.value).endswith("the episode restarted server-side. " + server.lost_detail)
+    assert info.value.message.endswith("the episode restarted server-side. " + server.lost_detail)
+    assert f"\nWhy:  {server.lost_detail}\nCode: DA-0001 expired" in str(info.value)
     server.restart()
     server.lost_reason, server.lost_detail = "unknown", None
     with pytest.raises(DreamSessionExpired) as plain:
         client.get_action(observation)
-    assert str(plain.value).endswith("the episode restarted server-side")
+    assert plain.value.message.endswith("the episode restarted server-side")
+    assert str(plain.value).endswith("; the episode restarted server-side\nCode: DA-0001 unknown")
 
 
 def test_a_slow_loop_is_warned_once_before_the_idle_limit(
@@ -652,8 +654,9 @@ def test_c37_unauthorized_is_never_retried(
         client.get_action(observation)
 
     assert len(server.requests) == 1
-    assert "; called http" in str(refused.value), "a refused key names the URL it was sent to and where that came from"
-    assert "keys work only on the site that made them (dev, staging and production are separate)" in str(refused.value)
+    assert "; called http" in refused.value.message, "a refused key names the URL it went to and where that came from"
+    assert "; this call went to http" in str(refused.value)
+    assert "keys work only on the site that made them" in str(refused.value)
 
 
 def test_c37_over_cap_says_the_budget_cap_not_the_key(
@@ -666,7 +669,7 @@ def test_c37_over_cap_says_the_budget_cap_not_the_key(
     with pytest.raises(DreamAuthError) as refused:
         client.get_action(observation)
 
-    message = str(refused.value)
+    message = refused.value.message
     assert (refused.value.code, refused.value.reason) == ("DA-1000", "over_cap")
     assert len(server.requests) == 1
     assert "DA-1000 UNAUTHORIZED (over_cap)" in message
@@ -685,13 +688,92 @@ def test_c37_no_credits_says_the_credits_ran_out_not_the_key(
     with pytest.raises(DreamAuthError) as refused:
         client.get_action(observation)
 
-    message = str(refused.value)
+    message = refused.value.message
     assert (refused.value.code, refused.value.reason) == ("DA-1000", "no_credits")
     assert len(server.requests) == 1
     assert "DA-1000 UNAUTHORIZED (no_credits)" in message
     assert "prepaid credits have run out" in message
     assert "add credits, or turn on auto-reload, on the platform's Billing page" in message
     assert "revoked" not in message and "another site" not in message and "budget cap" not in message
+
+
+@pytest.mark.parametrize(
+    ("reason", "words"),
+    [
+        ("not_entitled", "this account may not run this model"),
+        ("region_not_supported", "requests aren't served from this country yet"),
+    ],
+)
+def test_c37_a_refusal_about_the_account_or_the_place_does_not_blame_the_key(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any], reason: str, words: str
+) -> None:
+    """C-37: `not_entitled` and `region_not_supported` say what is wrong (the model, the country), not that the key
+    may be from another site, and their `Fix:` line names no site, since the site is not the fault."""
+    server.fail_next("DA-1000", reason, detail="why")
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    assert words in refused.value.hint
+    assert "another site" not in refused.value.hint and "this call went to" not in refused.value.hint
+
+
+def test_c37_a_disabled_key_says_it_was_switched_off(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]
+) -> None:
+    """C-37: a `disabled` key says it was revoked or the account suspended, and to make a new one."""
+    server.fail_next("DA-1000", "disabled", detail="key 'station'")
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    assert refused.value.hint.startswith("this key was revoked, or the account is suspended; make a new key")
+    assert "another site" not in refused.value.hint and "; this call went to http" in refused.value.hint
+
+
+def test_c37_an_unknown_key_says_what_its_fingerprint_is(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any]
+) -> None:
+    """C-37: the gateway names an unknown key only by the start of its hash; the `Why:` line says what that is."""
+    server.fail_next("DA-1000", "unknown_key", detail="3f9a2c1d")
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    why = "no API key on this site matches the one sent; support can look it up by its fingerprint 3f9a2c1d"
+    assert f"\nWhy:  {why}\n" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("reason", "detail", "why"),
+    [
+        ("disabled", "'lab-yam-1'", "your key 'lab-yam-1' was switched off"),
+        ("no_credits", "'lab-yam-1'", "your key 'lab-yam-1' is paused because the account's credits ran out"),
+        (
+            "over_cap",
+            "'lab-yam-1'",
+            "your key 'lab-yam-1' is paused because the account passed its monthly spending cap",
+        ),
+        (
+            "no_credits",
+            "3f9a2c1d",
+            "your key is paused because the account's credits ran out; "
+            "support can look it up by its fingerprint 3f9a2c1d",
+        ),
+    ],
+)
+def test_c37_a_paused_keys_why_says_what_its_name_is(
+    server: FakeDreamAPI, client: PolicyClient, observation: dict[str, Any], reason: str, detail: str, why: str
+) -> None:
+    """C-37: the gateway names a switched-off or paused key alone (its name, or the start of its hash); the `Why:`
+    line says that it is the key and what happened to it."""
+    server.fail_next("DA-1000", reason, detail=detail)
+
+    with pytest.raises(DreamAuthError) as refused:
+        client.get_action(observation)
+
+    assert f"\nWhy:  {why}\n" in str(refused.value)
+    assert refused.value.detail == why
 
 
 # ----------------------------------------------------------------------------- episodes

@@ -72,8 +72,26 @@ def error_code(exc: BaseException) -> str:
     return reason if isinstance(reason, str) and reason else type(exc).__name__
 
 
-## The `error_code` of a run DreamAPI ended by refusing the station's key as `disabled` (the account is out of credit
-## or over its spending limit, or the key was revoked), after which the station brought the arms home
+## The `error_code` of a run DreamAPI ended by refusing the station's key as `disabled` (the key was revoked, or the
+## account suspended), after which the station brought the arms home
 ## (`robots.station`, unless the station file sets `home_on_key_refused: false`). The station's own code rather than
 ## DreamAPI's reason, so a page can say both why the run stopped and that the arms are home.
 KEY_REFUSED = "key_refused"
+
+
+def with_run_note(text: str, note: str) -> str | None:
+    """A `dream` error's text with what happened to the run on its own `Run:` line, just above its `Code:` line.
+
+    The client's errors end on their `Code:` line (`dream.errors.DreamError`); a sentence added after the text would
+    land on that line ("Code: DA-1000 disabled; the run stopped"), and a text quoted inside a sentence would say the
+    error's first line twice. This keeps the error's lines as they are and adds one.
+
+    @param text The error's text, `str()` of a `dream.DreamError`.
+    @param note What the run did, one sentence without its full stop ("the run stopped and the arms went home").
+    @return The text with the `Run:` line, or None when the text does not end on a `Code:` line (an error with no
+        labelled lines), for the caller to word as before.
+    """
+    head, code_line, code = text.rpartition("\nCode: ")
+    if not code_line or "\n" in code:
+        return None
+    return f"{head}\nRun:  {note}{code_line}{code}"

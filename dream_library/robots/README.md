@@ -249,7 +249,7 @@ beyond the ones listed.
 | `obs_fps` | `float` | `5.0` | Rate those frames are kept at (the training video fps): each camera encodes one capture every `1 / obs_fps` seconds and the dream client keeps them at this rate; a value other than 5 is passed to it as its `obs_fps` |
 | `face_blur` | `bool` | `true` | Blur faces out of every sampled frame at capture (`shared.faceblur`) and out of every frame the live agent encodes; off sends raw frames |
 | `home_before_motors_off` | `bool` | `false` | `dreamcli setup` only: after the powered checks, *Switch off the motors* drives the held arms home at the checks' own pace, then switches them off; if that move fails or takes past 15 s the motors go off anyway, where the arms stopped, and the page says so. Off, the arms go limp where they hold, as before. The wizard reads it from the file when it starts and Save keeps it; the station agent ignores it |
-| `home_on_key_refused` | `bool` | `true` | The station agent only: a run DreamAPI ends by refusing the key as `disabled` (the account is out of credit or over its spending limit, or the key was revoked) is followed by the Home move, and the run ends in `error` with `error_code` `key_refused` (*Station agent*). `false`, the arms hold where the run left them, as for any other fault. Save in `dreamcli setup` keeps it |
+| `home_on_key_refused` | `bool` | `true` | The station agent only: a run DreamAPI ends by refusing the key as `disabled` (the key was revoked, or the account suspended) is followed by the Home move, and the run ends in `error` with `error_code` `key_refused` (*Station agent*). `false`, the arms hold where the run left them, as for any other fault. Save in `dreamcli setup` keeps it |
 | `exposure` | mapping | managed | Managed colour exposure for RealSense cameras, our YAM stations' default: `managed` (`true`), `target_median` (`90`, the grey level the frame median is held at), `limit_us` (null, a ceiling under 85% of the frame period: an exposure of the whole period leaves the sensor no time to read the image out and it delivers half its rate), `seed_us` (null, half the ceiling), `smooth_idle` (`true`; settle at full speed once after the camera opens, then follow drift between runs only after 3 s off target and at most 5% a step, so an idle station's live view does not flicker; `false` brings back full-speed steps between runs). The firmware's auto-exposure is off and the capture thread steers exposure, then gain, between runs; the station holds both for the length of a run. Highlights come before the median: a frame with more than 1% of its pixels clipped is darkened whatever its median, and one clipping over 0.5% is never brightened, so a wrist camera metered with a dark backdrop in view keeps the table's detail. `managed: false` is the firmware's own auto-exposure. Ignored by OpenCV devices |
 | `rollouts` | `RolloutsConfig` | off | Saves every run as a LeRobot v2.1 episode on this disk too (below, *Your rollouts*): `enabled` (`false`), `dir` (`~/.dreamlabs/rollouts`), `robot_name` (this machine's hostname) |
 | `live` | `LiveConfig` or absent | absent | Live View (below): absent, the station shows nothing on the platform's Live View page |
@@ -311,7 +311,7 @@ On an SO-101 (`body: so101`) an arm section takes these keys, and every other fa
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `can_channel` | `str` | required | The arm's serial port by id, `/dev/serial/by-id/...` (`ls -l /dev/serial/by-id/`), or by USB port, `/dev/serial/by-path/...`, when two adapters report one serial. A `/dev/ttyACM*` name fails at load: it changes when a cable is replugged, so the arms could swap |
-| `calibration` | `str` | required | The arm's LeRobot calibration file, what `dreamcli setup` (or `lerobot-calibrate`) wrote for it with the arm in LeRobot's middle pose (by default under `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/`); a relative path is read from the config file's directory. The gripper's closed and open ends are its gripper range. An arm whose servos hold another calibration refuses to start |
+| `calibration` | `str` | required | The arm's LeRobot calibration file, what `dreamcli setup` (or `lerobot-calibrate`) wrote for it with the arm in LeRobot's middle pose (by default under `~/.cache/huggingface/lerobot/calibration/robots/so_follower/`, or `so101_follower/` with older LeRobot and the wizard's own); a relative path is read from the config file's directory. The gripper's closed and open ends are its gripper range. An arm whose servos hold another calibration refuses to start |
 | `home` | six `float` | required, no default | The arm's home pose, five joints and a 0 (the SO-101 has five joints; a sixth angle other than 0 fails at load). Its zero pose stands the arm up |
 
 On a robot of your own (`body: custom`) an arm section takes `can_channel` (the device your driver opens: a CAN
@@ -631,7 +631,8 @@ its time) and about 5 MB a minute of disk at 27 KB a frame.
 
 When the robot behaves oddly, run `dreamcli robot report` after the run; every run is traced, so there is nothing to
 set up. It prints a few PASS or PROBLEM lines (the cameras, the state sent, the loop, each arm's joints commanded vs
-achieved), then the worst problem and what to do, and writes a PNG of each joint beside the trace:
+achieved), then the worst problem and what to do, and writes a PNG of each joint beside the trace. On a one-arm
+station only its one arm gets joint lines and panels; the parked stand-in is left out:
 
 ```text
 $ dreamcli robot report
@@ -921,13 +922,14 @@ Every run's dream client records the run on a platform that takes recordings (`L
 ```
 
 Each folder is a LeRobot v2.1 dataset of one episode, so it loads as it is (`LeRobotDataset(repo_id, root=folder)`),
-and the check `dream.datasets` runs before it uploads a dataset accepts the whole `rollouts` folder as it is:
+and the check `dream.datasets` runs before it uploads a dataset accepts the whole `rollouts` folder as it is when its
+episodes record the same arms:
 
 | What | Where |
 | --- | --- |
 | Every camera, at the size the camera delivers, one VP9 MP4 each | `videos/chunk-000/observation.images.<camera>/episode_000000.mp4` |
-| Measured joints and gripper of both arms per tick (14 numbers: left joint 0 to 5, left gripper, then the right arm) | `data/chunk-000/episode_000000.parquet`, column `observation.state` |
-| What the loop commanded per tick, same 14 numbers, after the start-up ramp and the speed clamp | same file, column `action` |
+| Measured joints and gripper of each arm per tick (two six-joint arms: 14 numbers, left joint 0 to 5, left gripper, then the right arm; `rollout.json`'s `joints` gives each arm's count). A one-arm station records its one arm alone, named by its side (`left_joint_0` to `left_gripper`): the parked stand-in is not in the episode, and no camera is added for it. A one-arm station's episodes from an older `dreamlabs` hold 14 numbers per tick, the parked stand-in as if it were a real arm: leave them out. Send a left-arm and a right-arm station's episodes apart too: the check refuses a folder that mixes any of these | `data/chunk-000/episode_000000.parquet`, column `observation.state` |
+| What the loop commanded per tick, the same numbers, after the start-up ramp and the speed clamp | same file, column `action` |
 | Time of each tick (`timestamp` is `frame_index / fps`; `rollout.t_monotonic_s` is the loop's own clock, with the gaps of any stalled ticks), the chunk and the row of it that was commanded | same file |
 | Prompt, checkpoint, robot name, body, rate, start time, how recording ended (`stop_reason`) and the message of the error that ended the run (`error`: DreamAPI's refusal, an arm's alarm) |  `rollout.json` |
 | The loop settings that change what the arms do or when a run gives up: `max_ee_speed_m_s`, `max_gripper_step`, `grip_force_cap`, `max_stall_ticks`, `action_timeout_s` (the rate is `fps`) | `rollout.json` |

@@ -102,8 +102,8 @@ class Trace:
     Attributes:
     - start_s: The run's first commanded tick on the loop's clock, seconds.
     - t_s: Each tick from the first, `[ticks]` seconds.
-    - measured: Per arm, `"left"` and `"right"`, the joints it read, `[ticks, joints]` radians.
-    - commanded: Per arm, the joints it was commanded, `[ticks, joints]` radians.
+    - measured: Per arm checked, `"left"`, `"right"` or both, the joints it read, `[ticks, joints]` radians.
+    - commanded: Per arm checked, the joints it was commanded, `[ticks, joints]` radians.
     """
 
     start_s: float
@@ -128,10 +128,12 @@ class Report:
     trace: Trace
 
 
-def report(trace_path: pathlib.Path) -> Report:
+def report(trace_path: pathlib.Path, arms: tuple[str, ...] | None = None) -> Report:
     """Reads the trace's last run and its model inputs, and checks them.
 
     @param trace_path The trace's CSV file.
+    @param arms The arms to check, from `robots.control.ARMS`; None checks the arms the run sent the model
+        (sent_arms()), so a one-arm run's parked stand-in (`robots.single_arm`) gets no line and no panel.
     @return The #Report.
     @throws ConfigError A file is missing or does not belong to the trace's last run.
     """
@@ -139,13 +141,35 @@ def report(trace_path: pathlib.Path) -> Report:
     start, *sets = read_inputs(trace_path, trace)
     if not sets:
         raise errors.ConfigError("the trace's last run kept no model inputs: it ended before handing any frames")
+    checked = arms if arms is not None else sent_arms(start)
+    trace = dataclasses.replace(
+        trace,
+        measured={arm: trace.measured[arm] for arm in checked},
+        commanded={arm: trace.commanded[arm] for arm in checked},
+    )
     hz = float(start["control_hz"])
     checks = _cameras(trace_path, sets, trace.start_s) + [_state(sets), _pauses(trace, hz)]
-    for arm in control.ARMS:
+    for arm in trace.commanded:
         checks += _arm(arm, trace, hz)
     prompts = " then ".join(dict.fromkeys(f'"{s["state"]["prompt"]}"' for s in sets))
     run = f"{trace.t_s[-1]:.0f} s at {hz:g} Hz, {prompts}"
     return Report(run, checks, trace)
+
+
+def sent_arms(start: dict[str, Any]) -> tuple[str, ...]:
+    """The arms a run sent the model, read from its own `run_start` record.
+
+    They are counted as the dream client counts a body's arms (`dream.client_ik.body_sides`).
+
+    @param start The run's `run_start` record (read_inputs()).
+    @return The one side its `state_spans` name parts of (a one-arm station's run, `robots.single_arm.OneArmWire`);
+        both arms when they name both or neither, or the record has no spans.
+    """
+    spans = start.get("state_spans")
+    if not isinstance(spans, dict):
+        return control.ARMS
+    named = tuple(arm for arm in control.ARMS if any(str(part).startswith(f"{arm}_") for part in spans))
+    return named if len(named) == 1 else control.ARMS
 
 
 def worst(checks: list[Check]) -> Check | None:
@@ -169,11 +193,12 @@ def plot(trace: Trace, checks: list[Check], out: pathlib.Path) -> None:
 
     failed = {check.name for check in checks if check.kind is not None}
     width, height = _PANEL
-    cols = max(trace.commanded[arm].shape[1] for arm in control.ARMS)
-    image = np.full((height * len(control.ARMS) + 30, width * cols, 3), 255, np.uint8)  # [H, W, 3]
+    arms = list(trace.commanded)
+    cols = max(trace.commanded[arm].shape[1] for arm in arms)
+    image = np.full((height * len(arms) + 30, width * cols, 3), 255, np.uint8)  # [H, W, 3]
     key = f"blue: commanded   orange: achieved   (rad, each panel t=0 to {trace.t_s[-1]:.0f} s)"
     cv2.putText(image, key, (8, 20), 0, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
-    for row, arm in enumerate(control.ARMS):
+    for row, arm in enumerate(arms):
         for j in range(trace.commanded[arm].shape[1]):
             name = f"{arm} arm joint {j}"
             x0, y0 = j * width, 30 + row * height

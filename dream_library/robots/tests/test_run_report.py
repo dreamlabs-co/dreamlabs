@@ -10,6 +10,7 @@ import asyncio
 import base64
 import collections
 import io
+import json
 import math
 import pathlib
 import shutil
@@ -21,6 +22,8 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 import pytest
+import test_single_arm
+import yaml
 
 from robots import cameras, cli, control, errors, run_report, types
 
@@ -400,3 +403,40 @@ def test_dreamcli_robot_report_says_when_the_station_turned_the_trace_off(tmp_pa
 
     assert cli.run(["--home", str(tmp_path), "robot", "report"], out=out) == 1
     assert out.getvalue().startswith(f"report: {tmp_path / cli.CONFIG_NAME} turns the trace off")
+
+
+def test_a_one_arm_report_checks_and_plots_the_one_arm_alone(tmp_path: pathlib.Path) -> None:
+    """Asked for the right arm alone, as a one-arm station asks: no line and no panel for the parked left arm."""
+    trace = fly(tmp_path, 12.0, {"left": healthy(), "right": healthy()}, 1.0, plain)
+
+    result = run_report.report(trace, ("right",))
+
+    assert [check.name for check in result.checks][-1] == "right arm"
+    assert not any(check.name.startswith("left arm") for check in result.checks)
+    png = tmp_path / "one.png"
+    run_report.plot(result.trace, result.checks, png)
+    assert cv2.imread(str(png)).shape == (150 + 30, conftest.ARM_DOF * 320, 3)
+
+
+def test_a_report_checks_the_arms_the_run_sent_whatever_the_station_file_says(tmp_path: pathlib.Path) -> None:
+    """The arms come from the run's own `run_start` (its `state_spans`, one side on a one-arm run), not from the
+    station file: a right-arm run reported after setup was redone as a left-arm station still checks the right arm,
+    and a named trace is read even when the station file no longer loads."""
+    arms = {"left": healthy(), "right": follower(1, {3: 0.2}, (0.0, 0.0))}
+    trace = fly(tmp_path, 12.0, arms, 1.0, plain)
+    inputs = control.trace_inputs_dir(str(trace)) / control.TRACE_INPUTS_NAME
+    records = [json.loads(line) for line in inputs.read_text(encoding="utf-8").splitlines()]
+    records[0]["state_spans"] = {"right_arm": [0, 6], "right_gripper": [6, 7]}
+    inputs.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    left = test_single_arm.one_arm_file(tmp_path, "left")
+    (tmp_path / cli.CONFIG_NAME).write_text(yaml.safe_dump(left), encoding="utf-8")
+    out = io.StringIO()
+
+    assert cli.run(["--home", str(tmp_path), "robot", "report", str(trace)], out=out) == 0
+    assert "PROBLEM  right arm joint 3" in out.getvalue() and "left arm" not in out.getvalue()
+
+    # A station file this release refuses (a policy image under 640x360, robots.config.POLICY_IMAGE_MIN_SIZE).
+    (tmp_path / cli.CONFIG_NAME).write_text(yaml.safe_dump(left | {"policy_image_size": "320x176"}), encoding="utf-8")
+    broken = io.StringIO()
+    assert cli.run(["--home", str(tmp_path), "robot", "report", str(trace)], out=broken) == 0
+    assert broken.getvalue() == out.getvalue()

@@ -1710,7 +1710,28 @@ def _checked_error(error: str | tuple[str, str | None] | None) -> tuple[str, str
     message, code = (error, None) if isinstance(error, str) or error is None else error
     if not message:
         return None
-    return str(message)[:_STATUS_ERROR_MAX_CHARS], str(code)[:_FIELD_MAX_CHARS] if code else None
+    return _fit_error(str(message)), str(code)[:_FIELD_MAX_CHARS] if code else None
+
+
+def _fit_error(message: str, limit: int = _STATUS_ERROR_MAX_CHARS) -> str:
+    """An error's text cut to `limit` characters, keeping the lines a reader needs most.
+
+    A client error's text is its line, then labelled lines ending on `Code:` (`dream.errors.DreamError`), and a station
+    may add a `Run:` line above `Code:`. A plain cut at the end lost the `Code:` line of a long refusal; here the tail
+    from `Run:` (or `Code:`) is kept whole and the lines between the first one and it (`Why:`, `Fix:`) are cut, with
+    "…" where the cut is. A text without those lines, or whose tail alone would not fit, is cut at the end.
+
+    @param message The error's text.
+    @param limit The most characters to keep.
+    @return The text, at most `limit` characters.
+    """
+    if len(message) <= limit:
+        return message
+    marks = [at for at in (message.rfind("\nRun:  "), message.rfind("\nCode: ")) if at > 0]
+    tail = message[min(marks) :] if marks else ""
+    if not tail or len(tail) + 1 >= limit:
+        return message[:limit]
+    return message[: limit - len(tail) - 1] + "…" + tail
 
 
 def _pose_message(arms: dict[str, tuple[list[float], float] | None] | None) -> dict[str, Any] | None:

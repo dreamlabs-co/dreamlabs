@@ -72,7 +72,7 @@ SYS0_SYNC_EXTRA_MS = 100.0
 
 ## The flag that runs an arm file whose tool point nobody marked (check_tool_point()), not advised: on `dreamcli robot
 ## run`, `dreamcli robot up` (passed to `robots.station`) and `python -m robots.run`, and named only in the refusal and
-## the customer docs' *Set it up yourself*.
+## the customer docs' *Measure the tool center point*.
 SKIP_TCP_FLAG = "--skip-tcp-calibration"
 
 ## What each action space executes, for the line policy_config() logs per run.
@@ -258,6 +258,8 @@ async def _run_from_home(
 def make_recorder(app: config.AppConfig, checkpoint: str, run_number: int) -> rollouts.Recorder | None:
     """The recorder that saves a run as an episode on this disk, or None when the config turns rollouts off.
 
+    A one-arm station records its one arm alone: the parked stand-in (`robots.single_arm`) is not part of the episode.
+
     @param app The parsed application config.
     @param checkpoint The model the run asks.
     @param run_number The run's ordinal, in the episode's folder name.
@@ -272,7 +274,11 @@ def make_recorder(app: config.AppConfig, checkpoint: str, run_number: int) -> ro
         run_number=run_number,
         fps=app.control_hz,
         camera_names=[camera.name for camera in app.cameras],
-        joints={"left": len(app.follower_l.home), "right": len(app.follower_r.home)},
+        joints={
+            side: len(arm.home)
+            for side, arm in (("left", app.follower_l), ("right", app.follower_r))
+            if not single_arm.is_standin(app, side)
+        },
         robot_id=None if app.live is None else app.live.robot_id,
         settings={key: getattr(app, key) for key in rollouts.SETTINGS},
     )
@@ -518,6 +524,8 @@ def policy_config(app: config.AppConfig, checkpoint: str | None = None, *, sys0:
     sync_above_ms = app.sys0_sync_above_ms if sys0 else app.sync_above_ms
     if sync_above_ms is not None:
         dream_config["sync_above_ms"] = sync_above_ms
+    if app.execution_horizon is not None:
+        dream_config["execution_horizon"] = app.execution_horizon
     if app.obs_window != config.AppConfig.obs_window:
         dream_config["obs_window"] = app.obs_window
     if app.obs_fps != config.AppConfig.obs_fps:

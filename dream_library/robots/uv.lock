@@ -513,7 +513,7 @@ requires-dist = [
 
 [[package]]
 name = "dream-robots"
-version = "0.8.0"
+version = "0.8.1"
 source = { editable = "." }
 dependencies = [
     { name = "av" },
@@ -598,7 +598,7 @@ dev = [
 
 [[package]]
 name = "dreamlabs-client"
-version = "1.1.25"
+version = "1.1.31"
 source = { editable = "../dream_client" }
 dependencies = [
     { name = "numpy" },

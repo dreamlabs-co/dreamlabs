@@ -796,7 +796,7 @@ def test_c07w_a_rotation_that_is_not_one_and_an_answer_without_a_slot_are_refuse
 
     with dream._open_policy({**connection, "embodiment": config}) as client:
         with pytest.raises(
-            DreamObservationError, match=r"(?m)^observation state part 'l_rot': a quaternion has length zero"
+            DreamObservationError, match=r"(?m)^Why:  observation state part 'l_rot': a quaternion has length zero"
         ):
             client.get_action({**observation, "state.l_rot": [0, 0, 0, 0]})
     assert server.requests == []

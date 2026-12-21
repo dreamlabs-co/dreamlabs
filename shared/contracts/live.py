@@ -457,9 +457,10 @@ class RobotStatus(pydantic.BaseModel):
       `None`.
     - error: Why no actions are reaching the arms, in the station's own words: while a run is on, the message of the
       control loop's last failed `get_action` (DreamAPI's `DA-2000 ... (pool_warming)` while a serve boots), which
-      the loop is still retrying; in `error`, what ended the run. At most #STATUS_ERROR_MAX_CHARS. The agent
-      leaves the key out rather than send `null`, because a relay older than the field forbids it like any unknown
-      key and closes the link `4002`.
+      the loop is still retrying; in `error`, what ended the run; in `idle`, a refusal for money (`over_cap`,
+      `no_credits`) that ended the last run and sent the arms home, until the next start. At most
+      #STATUS_ERROR_MAX_CHARS. The agent leaves the key out rather than send `null`, because a relay older than the
+      field forbids it like any unknown key and closes the link `4002`.
     - session_id: The DreamAPI session of the run in progress (the uuid the gateway minted on the episode's first
       `get_action`), left out before the first chunk and between runs; the unique identity of a run across station
       restarts, and the key that joins the stored run to the platform's usage rows.

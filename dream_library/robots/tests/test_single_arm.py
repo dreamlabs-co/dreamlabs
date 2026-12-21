@@ -406,3 +406,21 @@ def test_a_dry_run_with_one_arm_sends_one_arm_and_two_cameras(
     frames = client.ticks[-1][0]
     assert set(frames) == {"video.scene", "video.wrist_r"}
     assert list(factory.buses) == [test_so101.PORT], "the stand-in opened a bus"
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_one_arm_run_records_its_one_arm_and_not_the_stand_in(tmp_path: pathlib.Path, side: str) -> None:
+    """The recorder a one-arm run builds names its one arm alone, so the parked stand-in is never saved as data."""
+    document = one_arm_file(tmp_path, side) | {"rollouts": {"enabled": True, "dir": str(tmp_path / "rollouts")}}
+    cfg = load(tmp_path, document)
+    real = cfg.follower_l if side == "left" else cfg.follower_r
+
+    recorder = run.make_recorder(cfg, "dreamlabs/dream-1-beta", run_number=1)
+
+    assert recorder is not None and recorder._fixed["joints"] == {side: len(real.home)}
+
+
+def test_a_two_arm_so101_run_records_both_arms(tmp_path: pathlib.Path, so101_embodiment: None) -> None:
+    document = test_so101.so101_file(tmp_path) | {"rollouts": {"enabled": True, "dir": str(tmp_path / "rollouts")}}
+    recorder = run.make_recorder(load(tmp_path, document), "dreamlabs/dream-1-beta", run_number=1)
+    assert recorder is not None and set(recorder._fixed["joints"]) == {"left", "right"}
