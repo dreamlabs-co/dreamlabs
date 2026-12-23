@@ -1,0 +1,32 @@
+{
+  "urdf": "so101_faas_right.urdf",
+  "base": "served_base",
+  "flange": "finger_lf",
+  "tcp": [
+    0.0161,
+    0.0,
+    -0.09653
+  ],
+  "approach": [
+    0.0,
+    0.0,
+    -1.0
+  ],
+  "jaw": [
+    -1.0,
+    0.0,
+    0.0
+  ],
+  "rest": [
+    -0.106,
+    -0.838,
+    0.74,
+    1.145,
+    -1.41
+  ],
+  "tcp_calibration": {
+    "status": "calibrated",
+    "at": "2026-12-10T07:45:00Z",
+    "digest": "3e2e2e2bf3b1294f"
+  }
+}

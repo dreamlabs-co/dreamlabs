@@ -42,6 +42,10 @@ SAMPLES: dict[str, tuple[str, ...]] = {
     "wrist_right": ("yam_wrist_right.jpg",),
 }
 
+## A camera row's `source` (and `value`) for No top camera: the station file's `blank: true`, black frames in the
+## top camera's slot (`robots.no_top_camera`).
+BLANK: str = "blank"
+
 ROLE_KINDS: dict[str, str] = {
     "top": "head",
     "scene": "head",
@@ -430,6 +434,8 @@ def camera_config(row: dict[str, Any]) -> config.CameraConfig:
     """
     value = str(row["value"])
     size = {"name": row["name"], "width": row["width"], "height": row["height"], "fps": row["fps"]}
+    if row["source"] == BLANK:
+        return config.CameraConfig(**size, blank=True)
     if row["source"] == "serial":
         return config.CameraConfig(**size, serial=value, rotate=row["rotate"])
     if row["source"] == "class":

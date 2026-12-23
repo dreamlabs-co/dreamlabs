@@ -95,6 +95,57 @@ def calibrated_camera(parent, name, entry, world=False, lower=0.0, tilt_up_deg=0
     )
 
 
+def add_room(asset, world, centre, half, top_z, floor_z, nums) -> None:
+    """A plain room around the table: wood floor, painted walls with a skirting board, and table legs.
+
+    @param asset MJCF asset section (needs the `oak` texture).
+    @param world MJCF worldbody.
+    @param centre Table centre (x, y).
+    @param half Table half extents (x, y).
+    @param top_z Table top height.
+    @param floor_z Floor height.
+    @param nums Formatter of number lists for MJCF attributes.
+    """
+    ET.SubElement(
+        asset,
+        "material",
+        name="floor",
+        texture="oak",
+        texrepeat="6 6",
+        texuniform="true",
+        specular=".02",
+        rgba=".72 .62 .52 1",
+    )
+    ET.SubElement(asset, "material", name="wall", rgba=".86 .84 .79 1", specular="0")
+    ET.SubElement(asset, "material", name="skirting", rgba=".95 .95 .93 1", specular=".02")
+    cx, cy = centre
+    ET.SubElement(world, "geom", type="plane", pos=nums((cx, cy, floor_z)), size="2.4 2.4 .05", material="floor")
+    h = 1.3
+    for dx, dy in ((1.8, 0), (-1.5, 0), (0, 1.9), (0, -1.9)):
+        size = (0.02, 2.0, h) if dx else (1.7, 0.02, h)
+        pos = (cx + dx, cy + dy, floor_z + h) if dx else (cx + 0.15, cy + dy, floor_z + h)
+        free = {"contype": "0", "conaffinity": "0"}
+        ET.SubElement(world, "geom", type="box", pos=nums(pos), size=nums(size), material="wall", **free)
+        sk = (pos[0] - 0.01 * np.sign(dx), pos[1] - 0.01 * np.sign(dy), floor_z + 0.05)
+        ET.SubElement(
+            world, "geom", type="box", pos=nums(sk), size=nums((size[0], size[1], 0.05)), material="skirting", **free
+        )
+    leg = (top_z - floor_z) / 2
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            pos = (cx + sx * (half[0] - 0.05), cy + sy * (half[1] - 0.05), floor_z + leg - 0.03)
+            ET.SubElement(
+                world,
+                "geom",
+                type="box",
+                pos=nums(pos),
+                size=nums((0.025, 0.025, leg - 0.03)),
+                rgba=".30 .24 .19 1",
+                contype="0",
+                conaffinity="0",
+            )
+
+
 def add_fruit_visual(asset, body, fruit):
     """Add a scanned fruit mesh and its texture.
     @param asset MJCF asset section.
@@ -249,7 +300,10 @@ def build_xml():
     world = ET.SubElement(root, "worldbody")
     ET.SubElement(world, "light", pos="-.8 .2 2.7", dir=".3 -.1 -1", diffuse=".55 .53 .50", ambient=".25 .25 .25")
     ET.SubElement(world, "light", pos="1 -.6 2", dir="-.4 .2 -1", diffuse=".4 .44 .48", castshadow="false")
-    ET.SubElement(world, "geom", type="plane", size="0 0 .05", rgba=".77 .80 .81 1")
+    add_room(asset, world, (0, -0.12), (0.65, 0.55), 0.76, 0.0, numbers)
+    # Pin the scene size to the table's (as before the room): MuJoCo scales the near clip and the shadow map by it,
+    # and the room's 8.8 m clipped everything within 8.8 cm of the wrist camera (the jaws) and blurred shadows.
+    ET.SubElement(root, "statistic", extent="1.85", center="0 -0.05 0.74")
     ET.SubElement(world, "geom", name="table", type="box", pos="0 -.12 .73", size=".65 .55 .03", material="oak")
     top_camera = calibrated_camera(
         world,

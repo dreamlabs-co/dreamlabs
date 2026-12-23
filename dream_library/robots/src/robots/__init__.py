@@ -1,6 +1,6 @@
 """Public inference control loop for a bimanual YAM follower setup driven by a `dream` policy.
 
-The package exports nothing but its version and the commit its wheel was built from. Import the modules directly, e.g.
+The package exports nothing but its version. Import the modules directly, e.g.
 `from robots import control`, `from robots import config`. The module map:
 
 - `robots.types`: the loop's own dataclasses (#robots.types.Observation in, #robots.types.Action out).
@@ -24,7 +24,6 @@ The package exports nothing but its version and the commit its wheel was built f
 """
 
 import importlib.metadata
-import re
 
 ## The distributions that install the package, by name: the dream library's wheel (`dreamlabs`), then
 ## `dream-robots` from a source checkout.
@@ -49,18 +48,5 @@ def _installed_version() -> str:
     return _SOURCE_VERSION
 
 
-def build_commit(version: str) -> str | None:
-    """The commit a version was built from: the `g<commit>` local part the platform gives its wheel.
-
-    @param version A version, such as `0.0.3+g1f100a0fc975`.
-    @return The commit's first 12 characters, such as `1f100a0fc975`; None for a version with no such part.
-    """
-    found = re.fullmatch(r"[^+]+\+g([A-Za-z0-9]+)", version)
-    return found.group(1) if found else None
-
-
 ## Package version, the installed distribution's (_installed_version()).
 __version__ = _installed_version()
-
-## The commit this install's wheel was built from (build_commit()); None from a source checkout.
-COMMIT = build_commit(__version__)

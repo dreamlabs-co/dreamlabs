@@ -1401,6 +1401,18 @@ def test_a_model_trained_on_yam_arms_runs_on_an_so101_whose_body_names_no_grippe
         assert sent[f"state.{side}_arm"] == [0.0] * 6
 
 
+## The Metal arm as an arm file (`dream.arm_file`), beside a copy of its URDF.
+METAL_ARM_FILE = {
+    "urdf": "arm.urdf",
+    "base": "base_link",
+    "flange": "link6",
+    "tcp": [0.135, 0.0, 0.0],
+    "approach": [1.0, 0.0, 0.0],
+    "jaw": [0.0, 1.0, 0.0],
+    "rest": [0.0, -1.2, 1.5, 0.0, 0.0, 0.0],
+}
+
+
 def test_a_model_trained_on_yam_arms_runs_on_an_arm_of_your_own_from_its_urdf(
     server: FakeDreamAPI, connection: dict[str, Any], tmp_path: Any
 ) -> None:
@@ -1408,16 +1420,7 @@ def test_a_model_trained_on_yam_arms_runs_on_an_arm_of_your_own_from_its_urdf(
     arm's own tool pose, and the reply's tool poses come back as the joints dream's own Metal arm returns."""
     specs = pytest.importorskip("dream_ik.specs")
     (tmp_path / "arm.urdf").write_text((specs.ASSETS / "metal.urdf").read_text())
-    arm = {
-        "urdf": "arm.urdf",
-        "base": "base_link",
-        "flange": "link6",
-        "tcp": [0.135, 0.0, 0.0],
-        "approach": [1.0, 0.0, 0.0],
-        "jaw": [0.0, 1.0, 0.0],
-        "rest": [0.0, -1.2, 1.5, 0.0, 0.0, 0.0],
-    }
-    (tmp_path / "arm.json").write_text(json.dumps(arm))
+    (tmp_path / "arm.json").write_text(json.dumps(METAL_ARM_FILE))
 
     def solve(ik: str) -> tuple[dict[str, Any], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         """The reply, the joints the client returns for it, and the tool's miss along the path (m)."""
@@ -1650,6 +1653,8 @@ def test_pad_holds_for_tick_and_continues_the_motion_for_traj() -> None:
     )
     assert np.array_equal(moved[: n - skip], poses[skip:])
     assert np.allclose(moved[n - skip :, :3, 3], np.arange(n, n + skip)[:, None] * step)
+    late = client_ik._pad(decode, poses, n - 1, continue_motion=True)
+    assert np.array_equal(late, np.repeat(poses[-1:], n, 0))  # one row left: held
 
 
 ## One SO-101 arm and its cameras, as a one-arm body names them (`dream.client_ik.body_sides`): one side's joints,
@@ -1739,8 +1744,18 @@ def test_one_arm_fills_the_models_cameras_less_the_missing_wrist_and_still_refus
 
 
 def test_one_arm_is_refused_on_an_arm_not_yet_checked_with_one_arm(connection: dict[str, Any]) -> None:
-    """One arm runs on the arms `ONE_ARM_ARMS` lists (the SO-101) only: a one-sided body on another arm is a config
-    error at `policy` that names the list, before anything is sent."""
+    """Of the arms dream ships, one arm runs on `ONE_ARM_ARMS` (the SO-101) only: a one-sided body on another is a
+    config error at `policy` that names the list, before anything is sent."""
     body = one_arm_so101_body("right")
     with pytest.raises(dream.DreamConfigError, match="one arm runs on"):
         ik_client({**connection, "checkpoint": BASE, "embodiment": body}, "metal")
+
+
+def test_one_arm_runs_on_an_arm_file(connection: dict[str, Any], tmp_path: Any) -> None:
+    """A one-sided body with an arm file solves that side alone, whatever the arm (here the Metal arm's URDF)."""
+    specs = pytest.importorskip("dream_ik.specs")
+    (tmp_path / "arm.urdf").write_text((specs.ASSETS / "metal.urdf").read_text())
+    (tmp_path / "arm.json").write_text(json.dumps(METAL_ARM_FILE))
+    keys = {**connection, "checkpoint": BASE, "embodiment": one_arm_so101_body("right")}
+    with ik_client(keys, str(tmp_path / "arm.json")) as client:
+        assert tuple(client._ik._solver.sides) == ("right",)

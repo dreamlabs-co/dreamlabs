@@ -123,7 +123,9 @@ from robots import (
     feetech,
     followers,
     kinematics,
+    library_update,
     motor_mode,
+    no_top_camera,
     run,
     setup_access,
     setup_cameras,
@@ -280,7 +282,9 @@ def _camera_entry(row: dict[str, Any]) -> dict[str, Any]:
     """One `cameras` entry of the file from a checked row."""
     entry: dict[str, Any] = {"name": row["name"]}
     value = str(row["value"])
-    if row["source"] == "device":
+    if row["source"] == setup_cameras.BLANK:
+        entry["blank"] = True
+    elif row["source"] == "device":
         entry["device"] = int(value) if value.isdigit() else value
     else:
         entry[setup_devices.CAMERA_KEYS[row["source"]]] = value
@@ -463,29 +467,19 @@ def register_robot(
     return dict(created)
 
 
-def build_warning(platform_url: str, ours: str | None) -> str | None:
-    """Says when this computer's dream library is another build than the one the platform runs.
+def library_update_for(account: credentials.Credentials) -> library_update.Update | None:
+    """The newer dream library to offer, from the platform the credentials name (#robots.library_update).
 
-    It compares the commit its wheel was built from (#robots.COMMIT) against `commit` of the platform's
-    `GET /v1/meta`, so a page from an older install is not taken for the platform's.
-
-    @param platform_url The platform, `http(s)://<host>[:<port>]` (the credentials').
-    @param ours This install's commit, its first 12 characters; None from a source checkout, which asks nothing.
-    @return The warning; None when the two match or the platform does not say its commit (`PLATFORM_SETTINGS_COMMIT`
-        off).
-    @throws OSError, ValueError The platform could not be asked, or answered no JSON.
+    @param account The credentials; the cache sits beside their file.
+    @return The update; None when `dreamlabs` is not installed, the platform names no newer release, or it could not
+        be asked and nothing is cached.
     """
-    if ours is None:
+    installed = library_update.installed_version()
+    if installed is None:
         return None
-    with urllib.request.urlopen(f"{platform_url.rstrip('/')}/v1/meta", timeout=REGISTER_TIMEOUT_S) as reply:
-        theirs: str | None = json.load(reply)["commit"]
-    # The wheel's version keeps the commit's letters and digits only, the first 12, as the platform's build does.
-    if theirs is None or re.sub(r"[^A-Za-z0-9]", "", theirs)[:12] == ours:
-        return None
-    return (
-        f"setup wizard: warning: this computer's dream library was built from {ours}, but {platform_url} runs "
-        f"{theirs[:12]}: install it again (pip install --upgrade dreamlabs), then run dreamcli setup again"
-    )
+    cache = library_update.cache_beside(account.path)
+    latest = library_update.known_latest(account.platform_url, cache, now=time.time())
+    return library_update.pending(installed, latest)
 
 
 def _platform_call(origin: str, api_key: str, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
@@ -671,6 +665,8 @@ def prefill(raw: dict[str, Any], body: str, roles: tuple[str, ...]) -> dict[str,
         entry = by_name.get(role) or by_kind.get(kind, {})
         source = next((source for source, key in setup_devices.CAMERA_KEYS.items() if key in entry), "device")
         value = entry.get(setup_devices.CAMERA_KEYS[source])
+        if entry.get("blank") is True:
+            source, value = setup_cameras.BLANK, setup_cameras.BLANK
         cameras.append(
             {
                 "name": role,
@@ -840,6 +836,8 @@ class SetupServer:
         add_embodiment: Callable[[str, dict[str, Any]], Embodiment] | None = None,
         ask_training_data: Callable[[str], dict[str, Any]] | None = None,
         ask_one_arm: Callable[[], bool] | None = None,
+        ask_no_top_camera: Callable[[], bool] | None = None,
+        ask_library_update: Callable[[], library_update.Update | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Any] = time.sleep,
     ) -> None:
@@ -868,6 +866,10 @@ class SetupServer:
         @param ask_training_data Where one of the account's fine-tunes' training data is.
         @param ask_one_arm Whether the account's platform offers a one-arm SO-101 (`robots.single_arm.offered`, its
             `GET /v1/meta`); raises OSError or ValueError when it cannot be asked.
+        @param ask_no_top_camera Whether the account's platform offers an SO-101 with no top camera
+            (`robots.no_top_camera.offered`, its `GET /v1/meta`); raises OSError or ValueError when it cannot be asked.
+        @param ask_library_update The newer dream library to offer, if any (library_update_for()), asked once on its
+            own thread (offered_update()); tests pass one.
         @param clock The session's monotonic clock; tests pass one that moves only when slept on.
         @param sleep The powered checks' sleep; tests pass one that does not wait.
         """
@@ -892,6 +894,13 @@ class SetupServer:
         )
         self._ask_one_arm = ask_one_arm or (lambda: single_arm.offered(account.platform_url))
         self._one_arm: bool | None = None
+        self._ask_no_top_camera = ask_no_top_camera or (lambda: no_top_camera.offered(account.platform_url))
+        self._no_top_camera: bool | None = None
+        self._ask_library_update = ask_library_update or (lambda: library_update_for(account))
+        self._library_update: library_update.Update | None = None
+        self._library_update_lock = threading.Lock()
+        self._library_update_thread: threading.Thread | None = None
+        self._library_update_known = threading.Event()
         self._ask_training_data = ask_training_data or (
             lambda model: fine_tuning.training_data(model, api_key=account.api_key)
         )
@@ -934,6 +943,7 @@ class SetupServer:
         self._thread.start()
         self._reader = threading.Thread(target=self._read_arms, name="setup-arms", daemon=True)
         self._reader.start()
+        self._begin_library_update()
         _log.info("setup wizard listening on %s:%d", self.host, self.port)
 
     def stop(self) -> None:
@@ -978,6 +988,53 @@ class SetupServer:
                 return False
         return self._one_arm
 
+    def no_top_camera_offered(self) -> bool:
+        """Whether the account's platform offers an SO-101 with no top camera (`PLATFORM_SO101_NO_TOP_CAMERA`).
+
+        Asked once: an answer is kept for the session, and a platform that could not be asked reads as not offering
+        it, asked again on the next call.
+
+        @return True when the platform's `GET /v1/meta` says `so101_no_top_camera` is on.
+        """
+        if self._no_top_camera is None:
+            try:
+                self._no_top_camera = self._ask_no_top_camera()
+            except (OSError, ValueError) as exc:
+                _log.warning(
+                    "setup: could not ask %s whether it offers no top camera: %s", self.account.platform_url, exc
+                )
+                return False
+        return self._no_top_camera
+
+    def offered_update(self) -> dict[str, str] | None:
+        """The newer dream library the page offers at its top, asked once per session.
+
+        The ask starts with the server (start()), so the page's first `/api/state` finds it answered; a request that
+        comes sooner waits for that one ask, at most #robots.library_update.ASK_TIMEOUT_S and a second, and sees no
+        banner if it is still unanswered then.
+
+        @return `{"installed", "latest", "command"}` (#robots.library_update.Update); None when nothing is newer.
+        """
+        self._begin_library_update()
+        self._library_update_known.wait(library_update.ASK_TIMEOUT_S + 1.0)
+        update = self._library_update
+        return None if update is None else {**dataclasses.asdict(update), "command": update.command}
+
+    def _begin_library_update(self) -> None:
+        with self._library_update_lock:
+            if self._library_update_thread is not None:
+                return
+            self._library_update_thread = threading.Thread(
+                target=self._learn_library_update, name="setup-library-update", daemon=True
+            )
+            self._library_update_thread.start()
+
+    def _learn_library_update(self) -> None:
+        try:
+            self._library_update = self._ask_library_update()
+        finally:
+            self._library_update_known.set()
+
     def state(self) -> dict[str, Any]:
         """What `/api/state` answers.
 
@@ -990,6 +1047,7 @@ class SetupServer:
         `over_ssh` is whether setup runs in an ssh session (#robots.setup_devices.over_ssh()), which a camera it may
         not open is explained by, and `multiplexer` the tmux or screen it runs in, if any
         (#robots.setup_devices.multiplexer()), outside which it must be started again to open one.
+        `library_update` is the newer dream library the page offers, or None (offered_update()).
 
         @return The dict; the key and the model are never sent to the page.
         """
@@ -1009,6 +1067,8 @@ class SetupServer:
             "existing_side": _one_side(self.existing),
             # Whether the page asks How many arms? on an SO-101: the platform offers one arm (one_arm_offered()).
             "one_arm": self.one_arm_offered(),
+            # Whether the camera step offers No top camera on an SO-101 (no_top_camera_offered()).
+            "no_top_camera": self.no_top_camera_offered(),
             "existing_embodiment": self.existing.get("embodiment")
             or _section(self.existing, "custom").get("embodiment"),
             "existing_driver": _section(self.existing, "custom").get("driver"),
@@ -1034,6 +1094,7 @@ class SetupServer:
             "station_name": socket.gethostname(),
             "over_ssh": setup_devices.over_ssh(),
             "multiplexer": setup_devices.multiplexer(),
+            "library_update": self.offered_update(),
             "gripper_switch": setup_gripper_mit(),
             "so101_match": setup_so101_match(),
             # Saved this run: a page opened again goes back to Save station rather than to the steps before it.
@@ -1662,6 +1723,7 @@ class SetupServer:
             raise ValueError("'cameras' must be a list of objects")
         checked = [_camera_row(row, i) for i, row in enumerate(rows)]
         names = [row["name"] for row in checked]
+        self._check_blank_rows(robot, checked)
         if robot.side is None:
             if sorted(names) != sorted(robot.roles):
                 raise ValueError(f"give each camera role exactly once: {list(robot.roles)}, got {names}")
@@ -1674,6 +1736,22 @@ class SetupServer:
                 f"a one-arm robot needs its wrist camera and a camera over the table, {list(needed)}; got {names}"
             )
         return checked
+
+    def _check_blank_rows(self, robot: setup_session.Robot, rows: list[dict[str, Any]]) -> None:
+        """Refuses a blank camera row (No top camera) but the one an SO-101 may have where its platform offers it.
+
+        @param robot The robot picked.
+        @param rows The checked camera rows.
+        @throws ValueError A blank row on another body, where the platform does not offer it, on a wrist role, or
+            more than one.
+        """
+        blank = [row["name"] for row in rows if row["source"] == setup_cameras.BLANK]
+        if not blank:
+            return
+        if robot.body != "so101" or not self.no_top_camera_offered():
+            raise ValueError("No top camera is offered for an SO-101 only, where the account's platform offers it")
+        if len(blank) > 1 or single_arm.is_wrist(blank[0]):
+            raise ValueError(f"only the camera over the table may be left out; got {blank}")
 
     def _references(self, robot: setup_session.Robot | None) -> dict[str, Any]:
         """Where each role's reference comes from, for the page's labels: `dataset`, `sample` (ours, by its kind), or
@@ -2175,12 +2253,6 @@ def main(
         )
         return 1
     try:
-        warning = build_warning(account.platform_url, robots.COMMIT)
-    except (OSError, ValueError) as exc:
-        warning = f"setup wizard: could not ask {account.platform_url} which build it runs, to compare: {exc}"
-    if warning is not None:
-        print(warning, file=out)
-    try:
         token = setup_access.new_token()
     except errors.ConfigError as exc:
         print(f"setup wizard: {exc}", file=out)
@@ -2458,8 +2530,9 @@ def _camera_row(row: dict[str, Any], index: int) -> dict[str, Any]:
     """
     where = f"cameras[{index}]"
     source = _text(row, f"{where}.source", "source")
-    if source not in setup_devices.CAMERA_SOURCES:
-        raise ValueError(f"'{where}.source' must be one of {setup_devices.CAMERA_SOURCES}, got {source!r}")
+    sources = (*setup_devices.CAMERA_SOURCES, setup_cameras.BLANK)
+    if source not in sources:
+        raise ValueError(f"'{where}.source' must be one of {sources}, got {source!r}")
     return {
         "name": _text(row, f"{where}.name", "name"),
         "source": source,

@@ -62,6 +62,8 @@ from robots import (
     feetech,
     followers,
     kinematics,
+    library_update,
+    no_top_camera,
     run,
     setup_access,
     setup_cameras,
@@ -3157,29 +3159,53 @@ def test_dreamcli_tcp_serves_without_a_key_and_says_where_the_arm_files_go(
     assert out.getvalue().startswith("dreamcli tcp: ") and "DREAM_API_URL" in out.getvalue()
 
 
-def test_setup_warns_when_this_computers_build_is_not_the_one_the_platform_runs(
-    monkeypatch: pytest.MonkeyPatch, platform: FakePlatform, tmp_path: pathlib.Path
+def test_the_state_offers_a_newer_library_once_per_session(platform: FakePlatform, tmp_path: pathlib.Path) -> None:
+    asked: list[None] = []
+    release = threading.Event()
+
+    def ask() -> library_update.Update | None:
+        asked.append(None)
+        release.wait(5.0)
+        return library_update.Update("1.0.53", "1.0.60")
+
+    server = setup_wizard.SetupServer(tmp_path / "station.yaml", platform.account, port=0, ask_library_update=ask)
+    offered = {"installed": "1.0.53", "latest": "1.0.60", "command": library_update.Update("1.0.53", "1.0.60").command}
+    answers: list[dict[str, str] | None] = []
+    pages = [threading.Thread(target=lambda: answers.append(server.offered_update())) for _ in range(3)]
+    for page in pages:
+        page.start()
+    release.set()
+    for page in pages:
+        page.join(5.0)
+    assert answers == [offered] * 3 and len(asked) == 1
+
+
+def test_the_state_offers_nothing_while_the_library_is_current(platform: FakePlatform, tmp_path: pathlib.Path) -> None:
+    target = tmp_path / "station.yaml"
+    server = setup_wizard.SetupServer(target, platform.account, port=0, ask_library_update=lambda: None)
+    assert server.offered_update() is None
+
+
+@pytest.mark.parametrize("update", [{"installed": "1.0.53", "latest": "1.0.60", "command": "pip upgrade"}, None])
+def test_the_page_says_to_update_the_library_at_its_top(
+    update: dict[str, str] | None, tmp_path: pathlib.Path, served: tuple[setup_wizard.SetupServer, str]
 ) -> None:
-    """The platform builds the wheel with its commit in the version (`4.0.0+g<first 12>`, robots.build_commit()).
-    `dreamcli setup` compares it with `commit` of the platform's `GET /v1/meta` and warns when they differ; it asks
-    nothing from a source checkout, and says nothing when they match or the platform does not say its commit."""
-    deployed = "1f100a0fc9756520b2ba1f7277035ad206cafc4e"
-    assert robots.build_commit("4.0.0+g1f100a0fc975") == deployed[:12]
-    assert robots.build_commit("0.8.0") is None and robots.build_commit("0+unknown") is None
-    assert setup_wizard.build_warning(platform.origin, None) is None and platform.calls == []
-    assert setup_wizard.build_warning(platform.origin, "04dd7bd8aaaa") is None  # the platform does not say
-    platform.meta = {"commit": deployed}
-    assert setup_wizard.build_warning(platform.origin, deployed[:12]) is None
-    monkeypatch.setattr(robots, "COMMIT", "04dd7bd8aaaa")
-    monkeypatch.setattr(setup_wizard.SetupServer, "start", lambda self: self.done.set())
-    monkeypatch.setattr(setup_wizard.SetupServer, "stop", lambda self: None)
-    out = io.StringIO()
-    assert setup_wizard.main(tmp_path / "station.yaml", port=0, browser=False, out=out) == 0
-    said = f"setup wizard: warning: this computer's dream library was built from 04dd7bd8aaaa, but {platform.origin}"
-    assert (
-        f"{said} runs 1f100a0fc975: install it again (pip install --upgrade dreamlabs), then run dreamcli setup again"
-        in out.getvalue()
-    )
+    _, base = served
+    state = {**json.loads(request(base, "GET", "/api/state")[2]), "library_update": update}
+    status = json.loads(request(base, "GET", "/api/status")[2])
+    scenario = {
+        "script": "setup_wizard_v2.js",
+        "replies": {"GET /api/state": state, "GET /api/status": status},
+        "show": ["libraryUpdate", "libraryUpdateText", "libraryUpdateCmd"],
+    }
+    ids = run_page(tmp_path, scenario)["ids"]
+    assert ids["libraryUpdate"]["hidden"] is (update is None)
+    if update is not None:
+        assert ids["libraryUpdateText"]["text"] == (
+            "Version 1.0.60 is available. This station has 1.0.53. Run this command on the station, then run "
+            "dreamcli setup again:"
+        )
+        assert ids["libraryUpdateCmd"]["text"] == "pip upgrade"
 
 
 def test_the_page_footer_shows_this_installs_version(
@@ -3858,6 +3884,200 @@ def test_the_done_screen_has_a_dry_run_with_the_page_of_what_the_model_sees_befo
         assert view < done.index('"dreamcli robot up --view"'), script
         assert ", check what the model sees" in done and "joints are in radians" in done, script
         assert """const model = S.pick === "yam" ? "" : ' --checkpoint "<your model>"';""" in done, script
+
+
+## A No top camera row, as the page posts it (setup_wizard_v2.js `setNoTop()`).
+BLANK_ROW = {"name": "scene", "source": "blank", "value": "blank", "width": 640, "height": 480, "fps": 30, "rotate": 0}
+
+
+def test_a_no_top_camera_row_is_written_as_a_blank_camera_and_read_back(tmp_path: pathlib.Path) -> None:
+    """The page's No top camera row is `blank: true` in the station file, opens as a blank camera for the
+    live views, and a saved file with a blank top camera prefills the row again, so the box opens ticked."""
+    row = setup_wizard._camera_row(BLANK_ROW, 0)
+    assert setup_wizard._camera_entry(row) == {
+        "name": "scene",
+        "blank": True,
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "rotate": 0,
+    }
+    camera = setup_cameras.camera_config(row)
+    assert camera.blank and camera.device is None and camera.serial is None and camera.source is None
+    saved = {"body": "so101", "cameras": [{"name": "scene", "blank": True, "width": 640, "height": 480}]}
+    scene = setup_wizard.prefill(saved, "so101", ("scene", "wrist_l", "wrist_r"))["cameras"][0]
+    assert (scene["name"], scene["source"], scene["value"]) == ("scene", "blank", "blank")
+    with pytest.raises(ValueError, match="must be one of"):
+        setup_wizard._camera_row({**BLANK_ROW, "source": "none"}, 0)
+
+
+def test_no_top_camera_is_offered_on_an_so101_where_the_platform_offers_it(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PLATFORM_SO101_NO_TOP_CAMERA: `/api/state` says whether the platform offers it, asked once; a blank row is
+    taken for the SO-101's camera over the table where it is on, and refused where it is off, on a wrist, on another
+    body, or twice."""
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    calibration = str(so101_fakes.write_calibration(tmp_path / "right.json"))
+    so101 = setup_session.so101_robot([calibration], "tester/so101-pick")
+    assert so101.roles == ("scene", "wrist_l", "wrist_r")
+    wrists = [dict(CAMERAS[1], name="wrist_l"), dict(CAMERAS[2], name="wrist_r")]
+    asked: list[str] = []
+    answer = [False]
+    monkeypatch.setattr(no_top_camera, "offered", lambda platform_url: asked.append(platform_url) or answer[0])
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.call("GET", "/api/state")[1]["no_top_camera"] is False
+        st.server.session.robot = so101
+        with pytest.raises(ValueError, match="where the account's platform offers it"):
+            st.server._camera_rows({"cameras": [BLANK_ROW, *wrists]})
+    assert len(asked) == 1, "asked once, then kept for the session"
+    answer[0] = True
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        assert st.call("GET", "/api/state")[1]["no_top_camera"] is True
+        st.server.session.robot = so101
+        rows = st.server._camera_rows({"cameras": [BLANK_ROW, *wrists]})
+        assert [row["source"] for row in rows] == ["blank", "device", "device"]
+        blank_wrist = [dict(CAMERAS[0], name="scene"), {**BLANK_ROW, "name": "wrist_l"}, wrists[1]]
+        with pytest.raises(ValueError, match="only the camera over the table may be left out"):
+            st.server._camera_rows({"cameras": blank_wrist})
+        st.server.session.robot = robot("yam")
+        yam_rows = [{**BLANK_ROW, "name": "top"}, *(dict(row) for row in CAMERAS[1:])]
+        with pytest.raises(ValueError, match="for an SO-101 only"):
+            st.server._camera_rows({"cameras": yam_rows})
+
+
+def test_an_so101_with_no_top_camera_saves_a_file_that_sends_the_table_cameras_role(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Save writes the blank top camera beside two real wrist cameras; the file loads, and the policy check the
+    agent runs passes with the model's three cameras, the blank one in the table camera's role."""
+    pytest.importorskip("dream_ik", reason="dream's IK needs Python 3.11 or newer")
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    machine_id = tmp_path / "machine-id"
+    machine_id.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    monkeypatch.setattr(setup_access, "MACHINE_ID_FILES", (machine_id,))
+    so101 = setup_session.so101_robot([], "tester/so101-pick")
+    both = arms("yam", kind="serial")
+    for side in ("left", "right"):
+        calibration = so101_fakes.write_calibration(tmp_path / f"{side}.json")
+        both[side]["settings"] = {"calibration": str(calibration)}
+        both[side]["home"] = np.append(HOMES[side][:5], 0.0)
+    rows = [
+        setup_wizard._camera_row(row, i)
+        for i, row in enumerate([BLANK_ROW, dict(CAMERAS[1], name="wrist_l"), dict(CAMERAS[2], name="wrist_r")])
+    ]
+    mapping = setup_wizard.build_config(so101, both, rows)
+    assert mapping["cameras"][0] == {
+        "name": "scene",
+        "blank": True,
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "rotate": 0,
+    }
+    setup_wizard.save(mapping, tmp_path / "station.yaml", platform.account, "emb_tester_so101_pick")
+    loaded = config.load(tmp_path / "station.yaml")
+    assert [camera.name for camera in loaded.cameras if camera.blank] == ["scene"]
+    dream_config = run.policy_config(loaded, "dreamlabs/dream-1-beta")
+    assert sorted(dream_config["embodiment"]["video"]) == ["scene", "wrist_l", "wrist_r"]
+
+
+@pytest.mark.parametrize("offered", [True, False])
+def test_the_camera_step_offers_no_top_camera_with_its_warning(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch, offered: bool
+) -> None:
+    """On an SO-101 where the platform offers it, the camera step shows My robot has no top camera; ticked, the
+    warning that the robot performs worse shows, the table camera's role needs no camera, and Continue opens the
+    blank row with the wrists. Where it is off, the box is hidden."""
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    page = setup_wizard.page_html(True)
+    assert 'id="noTop"' in page and "perform worse without a top camera" in page
+    assert "not the best representation of what the model can do" in page
+    calibration = str(so101_fakes.write_calibration(tmp_path / "right.json"))
+    so101 = setup_session.so101_robot([calibration], "tester/so101-pick")
+    wrists = [dict(CAMERAS[1], name="wrist_l"), dict(CAMERAS[2], name="wrist_r")]
+    saved = {
+        "body": "so101",
+        "cameras": [setup_wizard._camera_entry(setup_wizard._camera_row(row, i)) for i, row in enumerate(wrists)],
+    }
+    picked = setup_wizard._pick_reply(so101, setup_wizard.prefill(saved, "so101", so101.roles))
+    monkeypatch.setattr(no_top_camera, "offered", lambda platform_url: offered)
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        state = st.call("GET", "/api/state")[1]
+        live = st.call("GET", "/api/status")[1]
+        assert state["no_top_camera"] is offered
+        shown = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {
+                    "GET /api/state": state,
+                    "GET /api/status": live,
+                    "POST /api/cameras/open": {"opened": {}},
+                    "POST /api/reach/paint": {"ok": True},
+                },
+                "set": {"state": state},
+                "call": "applyPick",
+                "args": [picked],
+                "after": [{"tick": "noTop"}, "markRoles", {"click": "camsDone"}] if offered else [],
+                "show": ["noTopBox", "noTopWarn", "camsDone"],
+            },
+        )
+    assert shown["errors"] == [], shown["errors"]
+    ids = shown["ids"]
+    assert ids["noTopBox"]["hidden"] is (not offered)
+    if not offered:
+        return
+    assert not ids["noTopWarn"]["hidden"], "ticked, the warning shows (showNoTop() reads the role's row)"
+    assert not ids["camsDone"]["blocked"], "the table camera's role is filled by No top camera"
+    opened = [r["body"] for r in shown["requests"] if r["key"] == "POST /api/cameras/open"]
+    assert opened and [(row["name"], row["source"]) for row in opened[-1]["cameras"]] == [
+        ("scene", "blank"),
+        ("wrist_l", "device"),
+        ("wrist_r", "device"),
+    ]
+
+
+@pytest.mark.parametrize("offered", [True, False])
+def test_a_saved_file_with_no_top_camera_opens_ticked_or_asks_for_a_camera(
+    tmp_path: pathlib.Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch, offered: bool
+) -> None:
+    """A station file saved with a blank top camera opens the camera step with the box ticked and the warning shown
+    where it is offered; where the platform has since turned it off, the table camera's role waits for a camera."""
+    if "so101_faas" not in setup_model.spec_names():
+        pytest.skip("this dream IK has no so101_faas")
+    calibration = str(so101_fakes.write_calibration(tmp_path / "right.json"))
+    so101 = setup_session.so101_robot([calibration], "tester/so101-pick")
+    rows = [BLANK_ROW, dict(CAMERAS[1], name="wrist_l"), dict(CAMERAS[2], name="wrist_r")]
+    saved = {
+        "body": "so101",
+        "cameras": [setup_wizard._camera_entry(setup_wizard._camera_row(row, i)) for i, row in enumerate(rows)],
+    }
+    picked = setup_wizard._pick_reply(so101, setup_wizard.prefill(saved, "so101", so101.roles))
+    monkeypatch.setattr(no_top_camera, "offered", lambda platform_url: offered)
+    with Station(tmp_path / "station.yaml", platform.account) as st:
+        state = st.call("GET", "/api/state")[1]
+        live = st.call("GET", "/api/status")[1]
+        shown = run_page(
+            tmp_path,
+            {
+                "script": "setup_wizard_v2.js",
+                "replies": {"GET /api/state": state, "GET /api/status": live, "POST /api/reach/paint": {"ok": True}},
+                "set": {"state": state},
+                "call": "applyPick",
+                "args": [picked],
+                "after": ["markRoles"],
+                "show": ["noTopBox", "noTopWarn", "camsDone"],
+            },
+        )
+    assert shown["errors"] == [], shown["errors"]
+    ids = shown["ids"]
+    assert ids["noTopBox"]["hidden"] is (not offered)
+    assert ids["noTopWarn"]["hidden"] is (not offered)
+    assert ids["camsDone"]["blocked"] is (not offered)
 
 
 def test_one_so101_arm_lists_only_its_own_wrist_and_a_saved_one_arm_file_opens_on_its_side(

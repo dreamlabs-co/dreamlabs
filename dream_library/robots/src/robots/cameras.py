@@ -15,8 +15,9 @@ the cameras encode for one period are captured within a frame period of each oth
 the client together. Every published `Frame` carries the newest encoded frame as `jpeg`, so a tick costs no
 encoding at all and the tick path never touches cv2.
 
-Two capture sources share one shape, `read() -> (ok, frame_bgr)` and `release()`:
-`cv2.VideoCapture` for a `device` in the config and #RealSenseSource for a `serial`.
+Capture sources share one shape, `read() -> (ok, frame_bgr)` and `release()`:
+`cv2.VideoCapture` for a `device` in the config, #RealSenseSource for a `serial`, and #BlankSource for `blank: true`
+(the black stand-in an SO-101 with no top camera sends in that camera's slot).
 `CameraReader.from_config()` picks one by which key is set; the reader itself does not know
 which it holds.
 
@@ -306,8 +307,10 @@ class CameraReader:
             cfg.fps,
             *policy_image_size,
         )
-        if cfg.source is not None:
-            source: Any = user_class.load(cfg.source, "camera")(cfg)
+        if cfg.blank:
+            source: Any = BlankSource(cfg.width, cfg.height, cfg.fps)
+        elif cfg.source is not None:
+            source = user_class.load(cfg.source, "camera")(cfg)
         elif cfg.serial is not None:
             source = RealSenseSource(cfg.serial, cfg.width, cfg.height, cfg.fps, exposure=exposure)
         elif cfg.device is None:
@@ -318,7 +321,9 @@ class CameraReader:
 
             source = cv2.VideoCapture(cfg.device)
             if not source.isOpened():
-                raise errors.CameraError(f"camera '{cfg.name}' could not open device {cfg.device!r}")
+                by_port = str(cfg.device).startswith("/dev/v4l/by-path/")
+                hint = ". This camera is known by its USB port." if by_port else ""
+                raise errors.CameraError(f"camera '{cfg.name}' could not open device {cfg.device!r}{hint}")
             # Requests, not guarantees: a driver silently keeps its own mode when it cannot honour
             # one. The wire carries no frame size, so the policy size below is what matters. MJPG
             # first: V4L2's default is uncompressed YUYV, which a USB 2 webcam cannot carry at 720p30
@@ -647,6 +652,41 @@ def usb_link(serial: str) -> str | None:
     except Exception as exc:  # A query that fails says nothing about the link; the open reports its own error.
         _log.warning("RealSense camera %s: could not read its USB link: %s", serial, exc)
     return None
+
+
+class BlankSource:
+    """No camera: black frames at the configured size and rate, in the `cv2.VideoCapture` read/release shape.
+
+    What a station with no camera over the table sends in that camera's slot (`robots.no_top_camera`), so the dream
+    client and the serve get the cameras the model reads; the model then sees nothing from above.
+    """
+
+    def __init__(self, width: int, height: int, fps: int, clock: Callable[[], float] = time.monotonic) -> None:
+        """Paces black `[height, width, 3]` frames at `fps`.
+
+        @param width Frame width in pixels.
+        @param height Frame height in pixels.
+        @param fps Frames per second read() delivers, as a camera would.
+        @param clock The monotonic clock read() paces by.
+        """
+        self._frame = np.zeros((height, width, 3), dtype=np.uint8)
+        self._period_s = 1.0 / fps
+        self._clock = clock
+        self._next_s = clock()
+
+    def read(self) -> tuple[bool, npt.NDArray[np.uint8]]:
+        """Waits for the next frame period, as a camera's read blocks.
+
+        @return `(True, frame_bgr)`, a black uint8 `[H, W, 3]` array the reader may keep.
+        """
+        wait_s = self._next_s - self._clock()
+        if wait_s > 0:
+            time.sleep(wait_s)
+        self._next_s = max(self._next_s, self._clock() - self._period_s) + self._period_s
+        return True, self._frame.copy()
+
+    def release(self) -> None:
+        """Nothing to release."""
 
 
 class RealSenseSource:

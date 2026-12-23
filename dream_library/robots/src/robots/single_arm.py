@@ -70,9 +70,21 @@ META_TIMEOUT_S: float = 10.0
 
 
 def offered(platform_url: str) -> bool:
-    """Whether the platform offers a one-arm SO-101: #OFFERED_FIELD is true in its `GET /v1/meta`.
+    """Whether the platform offers a one-arm SO-101: #OFFERED_FIELD is true in its `GET /v1/meta` (#meta_flag).
 
     @param platform_url The platform, `http(s)://<host>[:<port>]` (the credentials').
+    @return True only when the field is true; a platform that does not carry the field (one from before the switch)
+        is False.
+    @throws OSError, ValueError The platform could not be asked, or answered no JSON object.
+    """
+    return meta_flag(platform_url, OFFERED_FIELD)
+
+
+def meta_flag(platform_url: str, field: str) -> bool:
+    """Whether a switch the platform serves in its `GET /v1/meta` is on.
+
+    @param platform_url The platform, `http(s)://<host>[:<port>]` (the credentials').
+    @param field The field: #OFFERED_FIELD, or another station switch (`robots.no_top_camera.OFFERED_FIELD`).
     @return True only when the field is true; a platform that does not carry the field (one from before the switch)
         is False.
     @throws OSError, ValueError The platform could not be asked, or answered no JSON object.
@@ -81,7 +93,7 @@ def offered(platform_url: str) -> bool:
         meta = json.load(reply)
     if not isinstance(meta, dict):
         raise ValueError(f"{platform_url}/v1/meta answered {type(meta).__name__}, not a JSON object")
-    return meta.get(OFFERED_FIELD) is True
+    return meta.get(field) is True
 
 
 def check_offered(app: config.AppConfig, platform_url: str | None = None) -> None:

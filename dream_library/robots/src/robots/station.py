@@ -72,6 +72,7 @@ from robots import (
     home,
     key_check,
     kinematics,
+    no_top_camera,
     rollouts,
     run,
     single_arm,
@@ -1140,7 +1141,8 @@ async def serve(
     @throws ConfigError The config is not what dream and the serve accept, i2rt is missing, or the config has a
         `live` section and the credentials have no key, the platform is `http://` off the box, or websockets is
         not installed, or the config names one arm and the platform does not offer one arm
-        (`robots.single_arm.check_offered`).
+        (`robots.single_arm.check_offered`), or the config has a blank camera and the platform does not offer an
+        SO-101 with no top camera (`robots.no_top_camera.check_offered`).
     @throws dream.DreamAuthError The platform refused the credentials' key, where it switches the check on
         (`robots.key_check`); nothing has opened.
     @throws CameraError A camera of the config cannot be opened.
@@ -1153,6 +1155,8 @@ async def serve(
         )
     # A one-arm file runs only where the platform offers one arm (PLATFORM_SO101_ONE_ARM), before an arm opens.
     single_arm.check_offered(cfg, account.platform_url)
+    # A file with no top camera runs only where the platform offers it (PLATFORM_SO101_NO_TOP_CAMERA), likewise.
+    no_top_camera.check_offered(cfg, account.platform_url)
     # A revoked key ends the start here, before an arm or a camera opens (PLATFORM_STATION_KEY_CHECK).
     await asyncio.to_thread(key_check.check, account)
 

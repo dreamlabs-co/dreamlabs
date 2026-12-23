@@ -1,0 +1,34 @@
+{
+  "urdf": "franka_droid.urdf",
+  "base": "panda_link0",
+  "flange": "panda_hand",
+  "tcp": [
+    0.0,
+    0.0,
+    0.165
+  ],
+  "approach": [
+    0.0,
+    0.0,
+    1.0
+  ],
+  "jaw": [
+    0.0,
+    -1.0,
+    0.0
+  ],
+  "rest": [
+    0.0,
+    -0.6283,
+    0.0,
+    -2.5133,
+    0.0,
+    1.885,
+    0.0
+  ],
+  "tcp_calibration": {
+    "status": "calibrated",
+    "at": "2026-12-22T05:00:00Z",
+    "digest": "0def1043e1735256"
+  }
+}

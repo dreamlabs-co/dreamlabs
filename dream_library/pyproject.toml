@@ -1,6 +1,6 @@
 [project]
 name = "dreamlabs"
-version = "1.0.76"
+version = "1.0.82"
 description = "The dream library: the robots package with its dreamcli station command, and the DreamAPI policy client (import dream, from dreamlabs-client), as one pip install."
 readme = "README.md"
 license = "Apache-2.0"
@@ -58,7 +58,7 @@ dependencies = [
     # `dream.errors.message_of()`, which the station quotes an error with now that an error's text starts with a plain
     # line, and the message for a key refused `no_credits`; 1.1.14: the one-arm request a one-arm SO-101 station
     # sends); the same major as the gateway accepts.
-    "dreamlabs-client[datasets,live]>=1.1.31,<2",
+    "dreamlabs-client[datasets,live]>=1.1.32,<2",
     "einops>=0.7 ; python_version >= '3.11'",
     "jax==0.7.1 ; python_version >= '3.11'",
     "jax-dataclasses==1.6.3 ; python_version >= '3.11'",
@@ -164,6 +164,15 @@ packages = ["robots/src/robots", "vendor/i2rt/i2rt", "vendor/pyroki/src/pyroki",
 "examples/yam_mujoco/README.md" = "dream_examples/yam_mujoco/README.md"
 "examples/yam_mujoco/CALIBRATION.md" = "dream_examples/yam_mujoco/CALIBRATION.md"
 "examples/yam_mujoco/assets" = "dream_examples/yam_mujoco/assets"
+"examples/core_loop.py" = "dream_examples/core_loop.py"
+"examples/droid_mujoco/droid_mujoco.py" = "dream_examples/droid_mujoco/droid_mujoco.py"
+"examples/droid_mujoco/droid_env.py" = "dream_examples/droid_mujoco/droid_env.py"
+"examples/droid_mujoco/README.md" = "dream_examples/droid_mujoco/README.md"
+"examples/droid_mujoco/assets" = "dream_examples/droid_mujoco/assets"
+"examples/so101_mujoco/so101_mujoco.py" = "dream_examples/so101_mujoco/so101_mujoco.py"
+"examples/so101_mujoco/so101_env.py" = "dream_examples/so101_mujoco/so101_env.py"
+"examples/so101_mujoco/README.md" = "dream_examples/so101_mujoco/README.md"
+"examples/so101_mujoco/assets" = "dream_examples/so101_mujoco/assets"
 
 [tool.ruff]
 line-length = 119

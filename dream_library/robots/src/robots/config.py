@@ -250,8 +250,8 @@ SERIAL_BY_PATH_PREFIX = "/dev/serial/by-path/"
 ## How a candleLight adapter driven over raw USB is named, a transport not supported here
 ## (`robots.robstride`): the same adapter is a SocketCAN link under the kernel's gs_usb driver.
 _RAW_USB_PREFIX = "gs_usb:"
-## Keys of one `cameras[i]` mapping; exactly one of `device` and `serial` is set.
-_CAMERA_KEYS = frozenset({"name", "device", "serial", "source", "width", "height", "fps", "rotate"})
+## Keys of one `cameras[i]` mapping; exactly one of `device`, `serial`, `source` and `blank` is set.
+_CAMERA_KEYS = frozenset({"name", "device", "serial", "source", "blank", "width", "height", "fps", "rotate"})
 LIVE_KEYS = frozenset({"robot_id", "cameras", *("width_px", "fps", "bitrate_kbps", "encoder", "record")})
 ## `live` keys an older station file may carry that no longer set anything: the encoding is the platform's
 ## (`dream.LiveViewClient`), and recording is every run's own dream client's. Read and ignored, with one log line.
@@ -461,9 +461,9 @@ def i2rt_gripper(gripper: str) -> str:
 class CameraConfig:
     """How to open one camera and what frame to expect from it.
 
-    A camera is an OpenCV device (`device`), an Intel RealSense (`serial`) or a camera class of your own (`source`),
-    exactly one: load() rejects an entry that sets two or none, and `CameraReader.from_config` picks the capture
-    source by which one is set.
+    A camera is an OpenCV device (`device`), an Intel RealSense (`serial`), a camera class of your own (`source`) or,
+    on an SO-101 with no camera over the table, a blank stand-in (`blank: true`), exactly one: load() rejects an entry
+    that sets two or none, and `CameraReader.from_config` picks the capture source by which one is set.
 
     Attributes:
     - name: Camera role (`top`, `left` or `right`); the adapter sends this camera's frames under it.
@@ -473,6 +473,8 @@ class CameraConfig:
       file's directory): `Class(camera_config)` opens the camera, `read()` returns `(ok, frame)` with a BGR
       `[height, width, 3]` uint8 frame, as `cv2.VideoCapture.read()` does, and `release()` lets it go. For an SDK
       camera OpenCV cannot open (GigE, ZED, a ROS topic). None for an OpenCV device or a RealSense.
+    - blank: No camera: the top camera's slot of an SO-101 that has none, filled with black frames of this size and
+      rate (`robots.cameras.BlankSource`), so the model is sent the cameras it reads (`robots.no_top_camera`).
     - width: Frame width in pixels.
     - height: Frame height in pixels.
     - fps: Capture rate requested from the driver.
@@ -488,6 +490,8 @@ class CameraConfig:
     serial: str | None = None
     ## Not a camera class of your own unless set.
     source: str | None = None
+    ## A real camera unless set.
+    blank: bool = False
     ## Capture rate requested from the driver.
     fps: int = 30
     ## No rotation.
@@ -767,6 +771,7 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
     if ik_solve is not None and ik_solve not in IK_SOLVES:
         raise errors.ConfigError(f"config key 'ik_solve' must be one of {list(IK_SOLVES)}, got {ik_solve!r}")
     cameras = _read_cameras(raw, base)
+    _check_blank_cameras(cameras, body)
     default_hz = {"makers": MAKERS_CONTROL_HZ, "metal": METAL_CONTROL_HZ, "so101": SO101_CONTROL_HZ}
     control_hz = _read_positive_float(raw, "control_hz", "", default=default_hz.get(body, AppConfig.control_hz))
     action_timeout_s = _read_positive_float(raw, "action_timeout_s", "", default=AppConfig.action_timeout_s)
@@ -1366,6 +1371,7 @@ def _read_camera(entry: Any, path: str, base: pathlib.Path) -> CameraConfig:
         raise errors.ConfigError(f"config key '{path}' must be a mapping, got {_describe(entry)}")
     _reject_unknown(entry, _CAMERA_KEYS, path)
     device, serial, source = _read_capture_source(entry, path, base)
+    blank = _read_bool(entry, "blank", path, default=CameraConfig.blank)
     rotate = _read_int(entry, "rotate", path, minimum=0, default=CameraConfig.rotate)
     if rotate not in _ROTATIONS:
         raise errors.ConfigError(f"config key '{path}.rotate' must be one of {_ROTATIONS}, got {rotate}")
@@ -1374,6 +1380,7 @@ def _read_camera(entry: Any, path: str, base: pathlib.Path) -> CameraConfig:
         device=device,
         serial=serial,
         source=source,
+        blank=blank,
         width=_read_int(entry, "width", path, minimum=1),
         height=_read_int(entry, "height", path, minimum=1),
         fps=_read_int(entry, "fps", path, minimum=1, default=CameraConfig.fps),
@@ -1384,20 +1391,23 @@ def _read_camera(entry: Any, path: str, base: pathlib.Path) -> CameraConfig:
 def _read_capture_source(
     entry: dict[str, Any], path: str, base: pathlib.Path
 ) -> tuple[int | str | None, str | None, str | None]:
-    """Reads `device`, `serial` and `source` of one camera entry: exactly one is set, and each has its type.
+    """Reads `device`, `serial` and `source` of one camera entry: exactly one is set, or `blank: true`, and each has
+    its type.
 
     @param entry The camera mapping.
     @param path The dotted location of `entry` for messages, e.g. `"cameras[0]"`.
     @param base The config file's directory, which a relative camera class file is read from.
     @return `(device, serial, source)`: an int index or str path, a non-empty str, or a class name
-        (#robots.user_class.path), the other two None.
-    @throws ConfigError Two or none are set, `device` is not an int or str, `serial` is not a non-empty str, or
-        `source` is not `module:Class` or `file.py:Class`.
+        (#robots.user_class.path), the other two None; all three None for a blank camera (`blank: true`).
+    @throws ConfigError Two or none are set (`blank: true` counting as one), `device` is not an int or str, `serial`
+        is not a non-empty str, or `source` is not `module:Class` or `file.py:Class`.
     """
     device = entry.get("device")
     serial = entry.get("serial")
     source = entry.get("source")
-    given = [key for key, value in (("device", device), ("serial", serial), ("source", source)) if value is not None]
+    # `blank: false` is a real camera's entry, as if the key were absent.
+    sources = (("device", device), ("serial", serial), ("source", source), ("blank", entry.get("blank") or None))
+    given = [key for key, value in sources if value is not None]
     if not given:
         raise errors.ConfigError(
             f"config key '{path}' needs '{path}.device' (OpenCV index, path or address), '{path}.serial' (RealSense "
@@ -1407,6 +1417,8 @@ def _read_capture_source(
         raise errors.ConfigError(
             f"config keys {' and '.join(f'{path}.{key}' for key in given)} are set; a camera names exactly one"
         )
+    if given == ["blank"]:
+        return None, None, None
     if source is not None:
         return None, None, user_class.path(_read_str(entry, "source", path), f"{path}.source", base)
     if device is not None and not (_is_int(device) or isinstance(device, str)):
@@ -1668,6 +1680,28 @@ def _read_single_arm(raw: dict[str, Any], body: str) -> str | None:
             f"this file's body is {body!r}"
         )
     return present[0]
+
+
+def _check_blank_cameras(cameras: list[CameraConfig], body: str) -> None:
+    """Refuses a blank camera (`blank: true`) anywhere but as the one stand-in of an SO-101 with no top camera.
+
+    Which role it stands in for (the camera over the table, never a wrist) is checked against the body's wire before
+    a run (`robots.no_top_camera.check_cameras`).
+
+    @param cameras The parsed cameras.
+    @param body The config's body.
+    @throws ConfigError A blank camera on a body other than an SO-101, or more than one.
+    """
+    blank = [camera.name for camera in cameras if camera.blank]
+    if blank and body != "so101":
+        raise errors.ConfigError(
+            f"config key 'cameras' has a blank camera {blank[0]!r}: 'blank: true' is for 'body: so101' only, an "
+            f"SO-101 with no camera over the table; this file's body is {body!r}"
+        )
+    if len(blank) > 1:
+        raise errors.ConfigError(
+            f"config key 'cameras' has blank cameras {blank}: only the camera over the table may be 'blank: true'"
+        )
 
 
 def _standin_arm(side: str) -> ArmConfig:

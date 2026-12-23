@@ -8,8 +8,8 @@ Windows, which has no exec, it waits for it) and the example's own terminal hand
 and the gateway from `~/.dreamlabs/credentials`, as every dream program does. self_test() runs an example's headless
 check instead, which needs no display and no key, for an install check.
 
-The one example today is `yam-mujoco`, Dream YAM Sim: two simulated YAM arms in MuJoCo, three cameras and a task
-terminal that sends each observation to Dream-1 and runs the joint chunks it answers (#EXAMPLES).
+The examples today are `yam-mujoco` (Dream YAM Sim), `droid-mujoco` (Dream Franka Droid Sim), and `so101-mujoco`
+(Dream SO-101 Sim) (#EXAMPLES).
 
 @see run(), self_test(), example_dir(), EXAMPLES
 """
@@ -50,6 +50,18 @@ EXAMPLES: dict[str, Example] = {
         self_test=("yam_env.py", "--headless"),
         summary="Dream YAM Sim: two simulated YAM arms in MuJoCo you give Dream-1 tasks to",
     ),
+    "droid-mujoco": Example(
+        directory="droid_mujoco",
+        entry="droid_mujoco.py",
+        self_test=("droid_mujoco.py", "--self-test"),
+        summary="Dream Franka Droid Sim: 7-DoF Franka + Robotiq 2F-85 tabletop MuJoCo scene for Dream-1",
+    ),
+    "so101-mujoco": Example(
+        directory="so101_mujoco",
+        entry="so101_mujoco.py",
+        self_test=("so101_mujoco.py", "--self-test"),
+        summary="Dream SO-101 Sim: 5-DoF single-arm SO-101 tabletop MuJoCo scene for Dream-1",
+    ),
 }
 
 ## Where the wheel puts the examples, relative to the directory the `robots` package is installed in.
@@ -83,7 +95,7 @@ def list_examples(out: IO[str] = sys.stdout) -> int:
     @return 0.
     """
     for name, example in EXAMPLES.items():
-        print(f"  {name:<12} {example.summary}", file=out)
+        print(f"  {name:<14} {example.summary}", file=out)
     print("run one with: dreamcli example <name>", file=out)
     return 0
 

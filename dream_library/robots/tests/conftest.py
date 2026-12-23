@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import math
 import pathlib
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -653,12 +654,16 @@ def credentials_path(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.T
 @pytest.fixture(autouse=True)
 def home_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
     """Points `~` at an empty directory of this test's own, so a run that records (`rollouts.dir` defaults to
-    `~/.dreamlabs/rollouts`) never writes into a developer's real home.
+    `~/.dreamlabs/rollouts`) never writes into a developer's real home, and unsets `XDG_CACHE_HOME`, so the library
+    update cache's fallback (`robots.library_update.fallback_cache()`) is under it too; the temp folder is this test's
+    own as well, so its last place (`robots.library_update.last_resort_cache()`) is never the machine's.
 
     @return The directory.
     """
     path = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(path))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("tmp")))
     return path
 
 
@@ -746,6 +751,15 @@ def one_arm_offered(monkeypatch: pytest.MonkeyPatch) -> None:
     from robots import single_arm
 
     monkeypatch.setattr(single_arm, "offered", lambda platform_url: True)
+
+
+@pytest.fixture(autouse=True)
+def no_top_camera_offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every platform a test meets offers an SO-101 with no top camera (`robots.no_top_camera.offered`), so no test
+    asks a real one; the tests of the switch itself set it otherwise."""
+    from robots import no_top_camera
+
+    monkeypatch.setattr(no_top_camera, "offered", lambda platform_url: True)
 
 
 @pytest.fixture(autouse=True)

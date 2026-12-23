@@ -65,6 +65,7 @@ import asyncio
 import collections
 import dataclasses
 import errno
+import http.client
 import importlib
 import json
 import logging
@@ -353,6 +354,7 @@ def robot_up(
     sleep: Callable[[float], object] = time.sleep,
     run_command: Callable[[Sequence[str]], int] = lambda argv: subprocess.call(argv),
     ready: Callable[[str, int], bool] | None = None,
+    linked: Callable[[str, int], bool | None] | None = None,
     port_free: Callable[[str, int], bool] | None = None,
     view_port: int | None = None,
 ) -> int:
@@ -386,6 +388,8 @@ def robot_up(
     @param sleep Blocking sleep, seconds; injected so tests do not wait.
     @param run_command Runs one argv; injected for tests. Used for the `ip link` calls only.
     @param ready Answers whether the agent's API on `(host, port)` is up; api_answers() when None, a fake in tests.
+    @param linked Answers whether a running agent's live link is up, None when it cannot tell; live_linked() when None,
+        a fake in tests.
     @param port_free Answers whether `(host, port)` can be bound.
     @param view_port The port of the page of what the model sees (`--view`, handed to the agent as `--view-port`),
         named in the report; None when the agent serves none.
@@ -398,7 +402,21 @@ def robot_up(
         return 1
     pid = running_pid(paths)
     if pid is not None:
-        print(f"the station is already running (pid {pid}); 'dreamcli robot down' stops it", file=out)
+        link = (linked if linked is not None else live_linked)(*_serve_flags(extra_args))
+        if link is False:
+            print(
+                "Your robot is running but isn't connected to Dream Labs. To see why, run 'dreamcli robot log'. "
+                "To restart, support the arms first because they go limp. "
+                "Run 'dreamcli robot down', then 'dreamcli robot up'.",
+                file=out,
+            )
+        else:
+            advice = "Give it a task in Live View." if link else "Run 'dreamcli robot log' to check its status."
+            print(
+                f"Your robot is already running. {advice} To turn it off, support the arms first because they go "
+                "limp, then run 'dreamcli robot down'.",
+                file=out,
+            )
         return 1
     held = arms_lock.held_by(paths.lock)
     if held is not None:
@@ -1066,11 +1084,38 @@ def main(argv: Sequence[str] | None = None) -> None:
     @param argv Command-line arguments; `sys.argv[1:]` when None.
     """
     try:
+        _print_library_update()
         code = run(argv)
     except KeyboardInterrupt:
         print("\nstopped by Ctrl-C", file=sys.stderr)
         code = 130
     sys.exit(code)
+
+
+def _print_library_update() -> None:
+    """Says on stderr, at most once a day, that a newer dream library is out (`robots.library_update`).
+
+    Only to a terminal, so a script, a service or a pipe never sees it, and only on a station with a key (from the
+    credentials file or the environment): without one, load() falls back to production, which a station not yet set
+    up has not chosen. A malformed credentials file is left to the command that needs it to say so. A command started
+    with its stderr closed (`2>&-`) has no `sys.stderr` and is told nothing.
+    """
+    if sys.stderr is None or not sys.stderr.isatty():
+        return
+    import dream
+    from dream import credentials
+
+    from robots import library_update
+
+    try:
+        account = credentials.load()
+    except dream.DreamConfigError:
+        return
+    if account.api_key is None:
+        return
+    line = library_update.terminal_notice(account.platform_url, account.path)
+    if line is not None:
+        print(line, file=sys.stderr)
 
 
 def run(argv: Sequence[str] | None = None, *, out: IO[str] = sys.stdout) -> int:
@@ -1383,6 +1428,24 @@ def api_answers(host: str, port: int) -> bool:
     except (urllib.error.URLError, OSError, ValueError):
         return False
     return isinstance(body, dict) and "state" in body
+
+
+def live_linked(host: str, port: int) -> bool | None:
+    """Whether a running station agent's live link is up, as its `GET /status` says (`live.linked`).
+
+    @param host The bind host the agent was started with.
+    @param port The API port.
+    @return The agent's answer; None when it gives none within #START_PROBE_TIMEOUT_S or runs no live link.
+    """
+    target = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    try:
+        with urllib.request.urlopen(f"http://{target}:{port}/status", timeout=START_PROBE_TIMEOUT_S) as reply:
+            body = json.loads(reply.read())
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None
+    live = body.get("live") if isinstance(body, dict) else None
+    link = live.get("linked") if isinstance(live, dict) else None
+    return link if isinstance(link, bool) else None
 
 
 def api_port_free(host: str, port: int) -> bool:

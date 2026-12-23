@@ -127,8 +127,81 @@ def test_up_starts_the_agent_detached_records_its_pid_and_reports_the_addresses(
 
     again = io.StringIO()
     assert cli.robot_up(home, command=agent(AGENT_SCRIPT), out=again, ready=up_now) == 1
-    assert f"already running (pid {pid})" in again.getvalue()
+    assert "already running" in again.getvalue()
     assert cli.running_pid(home) == pid
+
+
+def test_up_on_a_running_station_that_lost_its_link_says_so_and_how_to_restart_it(
+    home: cli.Paths, agent: Callable[[str], list[str]], cleanup: None
+) -> None:
+    """The page tells the owner of an unlinked robot to run `up`, which used to answer only that the station was
+    already running. One whose `/status` says its link is down is named as that, with the restart and the warning that
+    the arms go limp on the way. Nothing is restarted."""
+    assert cli.robot_up(home, command=agent(AGENT_SCRIPT), out=io.StringIO(), ready=up_now) == 0
+    pid = cli.running_pid(home)
+    asked: list[tuple[str, int]] = []
+
+    def up(link: bool | None) -> str:
+        out = io.StringIO()
+        flags = ["--api-port", "9091"]
+        linked = lambda host, port: asked.append((host, port)) or link  # noqa: E731
+        assert cli.robot_up(home, command=agent(AGENT_SCRIPT), extra_args=flags, out=out, linked=linked) == 1
+        return out.getvalue()
+
+    lost = up(False)
+    assert "isn't connected to Dream Labs" in lost and "dreamcli robot log" in lost
+    assert lost.index("support the arms first") < lost.index("Run 'dreamcli robot down', then 'dreamcli robot up'.")
+    assert "Give it a task in Live View" in up(True)
+    unknown = up(None)
+    assert "Live View" not in unknown and "dreamcli robot log" in unknown
+    assert unknown.index("support the arms first") < unknown.index("dreamcli robot down")
+    assert asked == [("127.0.0.1", 9091)] * 3, "asked on the port the flags name"
+    assert cli.running_pid(home) == pid
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (b'{"state": "idle", "live": {"linked": false}}', False),
+        (b'{"state": "idle", "live": {"linked": true}}', True),
+        (b'{"state": "idle"}', None),
+        (b"<html>not a status</html>", None),
+    ],
+)
+def test_live_linked_reads_the_agents_own_answer_and_never_guesses(body: bytes, expected: bool | None) -> None:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert cli.live_linked("0.0.0.0", server.server_port) is expected
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert cli.live_linked("127.0.0.1", server.server_port) is None, "nothing answers"
+
+
+@pytest.mark.parametrize("reply", [b"SSH-2.0-OpenSSH_9.6\r\n", b"HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\n{"])
+def test_live_linked_handles_non_http_and_truncated_responses(reply: bytes) -> None:
+    """A different service or a truncated reply leaves the link status unknown."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def answer() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(reply)
+
+        threading.Thread(target=answer, daemon=True).start()
+        assert cli.live_linked("127.0.0.1", server.getsockname()[1]) is None
 
 
 def test_down_sends_sigint_waits_for_the_exit_and_removes_the_pid_file(

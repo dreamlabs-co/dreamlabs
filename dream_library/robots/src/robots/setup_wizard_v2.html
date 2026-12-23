@@ -35,6 +35,8 @@
   <div id="offline" class="banner bad" hidden><span class="title">Can't load the 3D viewer.</span><span>This page needs an internet connection to load three.js from cdn.jsdelivr.net. Connect the station to the internet, then reload the page.</span></div>
   <div id="agent" class="banner hidden" role="status"><span class="title">Stop your robot first.</span><span>Your robot is running and is using the arms and cameras. Run this command on the station, in its terminal or your SSH session, then reload this page:</span><div class="term"><div class="termhead"><span class="termlabel">Terminal</span><button type="button" class="copy" data-copy="agentCmd" aria-label="Copy to the clipboard" title="Copy"></button></div><pre><code id="agentCmd"><span class="tk-cmd">dreamcli</span> robot down</code></pre></div></div>
 
+  <div id="libraryUpdate" class="banner hidden" role="status"><span class="title">Update the dream library.</span><span id="libraryUpdateText"></span><div class="term"><div class="termhead"><span class="termlabel">Terminal</span><button type="button" class="copy" data-copy="libraryUpdateCmd" aria-label="Copy to the clipboard" title="Copy"></button></div><pre><code id="libraryUpdateCmd"></code></pre></div></div>
+
   <div id="steps">
   <section class="stepcard" id="wayCard">
     <header><span class="step">1</span><h2>Choose setup method</h2></header>
@@ -304,6 +306,10 @@
           <div class="typed"><input id="typedCam" placeholder="rtsp://192.168.1.50/stream1" aria-label="Your camera's address or class"><button id="addCam">Add camera</button></div>
         </div>
         <div class="banner hidden" id="camAccess" role="status"></div>
+        <div id="noTopBox" class="col hidden" style="gap: 12px">
+          <label class="confirm"><input type="checkbox" id="noTop"> My robot has no top camera</label>
+          <div class="banner bad hidden" id="noTopWarn" role="alert"><span class="title">Your robot will perform worse without a top camera</span><span>Dream-1 was trained with a camera over the table. Without one, the model sees the table only through the wrist cameras, so it performs worse, and runs on this robot are not the best representation of what the model can do. For the best results, add a camera over the table, then clear this box and give it the Head role.</span></div>
+        </div>
         <div class="err" id="camErr" role="alert"></div>
       </div>
       <div class="actions" id="camsActions"><button class="primary next blocked" id="camsDone">Continue</button><span class="note" id="camsDoneNeed" aria-live="polite"></span></div>

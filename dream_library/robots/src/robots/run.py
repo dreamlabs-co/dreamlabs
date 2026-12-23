@@ -39,7 +39,20 @@ import dream
 import numpy as np
 import numpy.typing as npt
 
-from robots import adapter, bodies, cameras, config, control, errors, followers, home, kinematics, rollouts, single_arm
+from robots import (
+    adapter,
+    bodies,
+    cameras,
+    config,
+    control,
+    errors,
+    followers,
+    home,
+    kinematics,
+    no_top_camera,
+    rollouts,
+    single_arm,
+)
 
 ## The model a YAM station runs unless a run names another: `robots.bodies.YAM_CHECKPOINT`, which says why.
 DEFAULT_CHECKPOINT = bodies.YAM_CHECKPOINT
@@ -122,13 +135,16 @@ async def main(
     @throws ConfigError The config has no `task` and none was given with `--task`; a one-shot run has no page to type
         one on.
     @throws ConfigError The config names one arm and the platform does not offer one arm
-        (`robots.single_arm.check_offered`).
+        (`robots.single_arm.check_offered`), or has a blank camera and the platform does not offer an SO-101 with no
+        top camera (`robots.no_top_camera.check_offered`).
     """
     if not config.task:
         raise errors.ConfigError("no task prompt: set 'task' in the config or pass --task")
     dream_config = policy_config(config, checkpoint)
     # A one-arm file runs only where the platform offers one arm (PLATFORM_SO101_ONE_ARM), before anything opens.
     single_arm.check_offered(config)
+    # A file with no top camera runs only where the platform offers it (PLATFORM_SO101_NO_TOP_CAMERA), likewise.
+    no_top_camera.check_offered(config)
     if "checkpoint" not in dream_config:
         raise errors.ConfigError(
             f"no checkpoint: a {config.body} body has no default model; pass --checkpoint, or set 'checkpoint' in "
@@ -453,7 +469,8 @@ def policy_config(app: config.AppConfig, checkpoint: str | None = None, *, sys0:
         sync_above_ms, ik}` (with `checkpoint` first when there is one) on a Makers or Metal arm, the `ik` head the
         config's `action_space`; that head is logged; plus `obs_window` and `obs_fps` when they are not the defaults.
     @throws ConfigError A camera name is not one of the body's camera roles, a one-arm station's cameras are not its
-        arm's wrist and the fixed camera (`robots.single_arm.check_cameras`), a body other than the YAM would run
+        arm's wrist and the fixed camera (`robots.single_arm.check_cameras`), a wrist camera is blank
+        (`robots.no_top_camera.check_cameras`), a body other than the YAM would run
         a model that answers in joints (#refuse_joint_space), or the model is a fine-tune of another embodiment than
         the one the config names, or `action_space` is `joint` and the model is not a fine-tune of that embodiment
         (`robots.bodies.check_model`), or an arm's home lists another count of joints than the wire's model of
@@ -469,6 +486,7 @@ def policy_config(app: config.AppConfig, checkpoint: str | None = None, *, sys0:
     # refused here instead, before an arm opens or moves.
     wire.for_arms({"left": len(app.follower_l.home), "right": len(app.follower_r.home)})
     single_arm.check_cameras(app, tuple(wire.camera_roles))
+    no_top_camera.check_cameras(app, tuple(wire.camera_roles))
     names = [camera.name for camera in app.cameras]
     not_roles = [name for name in names if name not in wire.camera_roles]
     if not_roles:

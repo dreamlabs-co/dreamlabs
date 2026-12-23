@@ -97,9 +97,8 @@ SIDES = {"right": ("q_r_chunk", "state.right_arm"), "left": ("q_l_chunk", "state
 ## Per side, the wrist camera role a model trained on YAM arms reads it under (`shared.datasets.embodiments`).
 WRIST_ROLE = {"right": "wrist_r", "left": "wrist_l"}
 
-## The arms a one-arm body may run on (#body_sides): only the SO-101 for now, the one arm a one-arm request has been
-## run on (robots #700's end-to-end run and the station tests). Another arm is added here once a one-arm run of it is
-## checked, with a test; the code below is the same for every arm in dream's IK.
+## The arms dream ships that a one-arm body may run on (#body_sides), beside any arm file: only the SO-101 for now.
+## Another is added here once a one-arm run of it is checked, with a test; the code below is the same for every arm.
 ONE_ARM_ARMS: tuple[str, ...] = ("so101_faas",)
 
 ## Per chunk key, the observation key of the measured joints the seam join anchors on (`SeamSmoother`).
@@ -186,10 +185,11 @@ class ClientIK:
         spec = EMBODIMENTS[arm]
         sides = body_sides(embodiment, spec.sides)
         if sides != spec.sides:
-            if arm not in ONE_ARM_ARMS:
+            if arm == config["arm"] and arm not in ONE_ARM_ARMS:
                 raise DreamConfigError(
-                    f"config key 'embodiment' names one arm ({sides[0]}), and one arm runs on {list(ONE_ARM_ARMS)} "
-                    f"only for now, not {config['arm']!r}: name both arms' parts in the embodiment"
+                    f"config key 'embodiment' names one arm ({sides[0]}), and one arm runs on an "
+                    f"arm file or {list(ONE_ARM_ARMS)} only for now, not {config['arm']!r}: name both arms' parts in "
+                    "the embodiment"
                 )
             arm = one_side(arm, sides[0])
             spec = EMBODIMENTS[arm]
@@ -1024,6 +1024,6 @@ def _pad(decode: Any, poses: npt.NDArray[np.float64], skip: int, continue_motion
     @return `[count, 4, 4]`.
     """
     kept = poses[skip:]
-    if continue_motion:
+    if continue_motion and len(kept) > 1:  # one row has no motion to continue
         return np.asarray(decode.extend_poses(kept, skip))
     return np.concatenate([kept, np.repeat(poses[-1:], skip, axis=0)])

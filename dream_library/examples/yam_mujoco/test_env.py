@@ -87,6 +87,39 @@ class EnvironmentTests(unittest.TestCase):
             self.env.step([0.1, 0, 0, 0, 0, 0, 1], [np.nan, 0, 0, 0, 0, 0, 1])
         np.testing.assert_array_equal(self.env.data.ctrl, previous)
 
+    def test_room_walls_enclose_cameras_without_corner_gaps(self):
+        from yam_env import VIEWER_AZIMUTH, VIEWER_DISTANCE, VIEWER_ELEVATION, VIEWER_LOOKAT
+
+        wall_mat = mujoco.mj_name2id(self.env.model, mujoco.mjtObj.mjOBJ_MATERIAL, "wall")
+        self.assertGreaterEqual(wall_mat, 0)
+        walls = [
+            (self.env.model.geom_pos[i], self.env.model.geom_size[i])
+            for i in range(self.env.model.ngeom)
+            if self.env.model.geom_matid[i] == wall_mat
+        ]
+        self.assertEqual(len(walls), 4)
+        x_walls = [w for w in walls if w[1][0] < w[1][1]]
+        y_walls = [w for w in walls if w[1][1] < w[1][0]]
+        self.assertEqual((len(x_walls), len(y_walls)), (2, 2))
+        x_lo, x_hi = sorted(p[0] for p, _ in x_walls)
+        y_lo, y_hi = sorted(p[1] for p, _ in y_walls)
+        for pos, half in y_walls:
+            self.assertLessEqual(pos[0] - half[0], x_lo, "y-wall leaves a -x corner gap")
+            self.assertGreaterEqual(pos[0] + half[0], x_hi, "y-wall leaves a +x corner gap")
+        for pos, half in x_walls:
+            self.assertLessEqual(pos[1] - half[1], y_lo, "x-wall leaves a -y corner gap")
+            self.assertGreaterEqual(pos[1] + half[1], y_hi, "x-wall leaves a +y corner gap")
+        for cam in ("top", "left", "right"):
+            pos = self.env.data.cam_xpos[self.env.model.camera(cam).id]
+            self.assertTrue(x_lo < pos[0] < x_hi and y_lo < pos[1] < y_hi, f"{cam} outside room: {pos}")
+        az, el = np.radians(VIEWER_AZIMUTH), np.radians(VIEWER_ELEVATION)
+        forward = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+        viewer_pos = np.asarray(VIEWER_LOOKAT) - VIEWER_DISTANCE * forward
+        self.assertTrue(
+            x_lo < viewer_pos[0] < x_hi and y_lo < viewer_pos[1] < y_hi,
+            f"viewer outside room: {viewer_pos}",
+        )
+
 
 ## What a station request carries: the joints, the station fields and the three camera windows.
 STATION_KEYS = (

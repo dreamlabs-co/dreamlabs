@@ -20,11 +20,7 @@ echo "export DREAM_SETUP_TOKEN=$(python3 -c 'import secrets; print(secrets.token
 
 From then on every run prints the same address (on the same port), so bookmark it. A value shorter than 22 characters, or holding anything but letters, digits, `-` and `_`, stops the command with a message that names the variable, never its value. Anyone with the address can power the arms, so keep it private: not in a shared channel, a screenshot or a ticket.
 
-The page's footer shows this install's version (`robots.__version__`). The dream library the platform builds carries
-the commit it was built from as `0.0.3+g<first 12 of the commit>`; `dreamcli setup` compares that commit with the one
-the platform runs (`commit` of its `GET /v1/meta`, when the platform returns it) and prints a warning
-when they differ: install the library again from the Setup API page, so the page is the platform's build. A source
-checkout asks nothing.
+The page's footer shows this install's version (`robots.__version__`). When the platform names a newer `dreamlabs` release than the one installed (`library_latest` of its `GET /v1/meta`, `PLATFORM_LIBRARY_LATEST`), the page opens with a banner, Update the dream library, that names both versions and gives this install's own upgrade command, `<python> -m pip install --upgrade dreamlabs`, to copy; setup goes on either way (`robots.library_update`, `GET /api/state`'s `library_update`). The answer is kept for a day beside the credentials file, or in `~/.cache/dreamlabs/` or a folder of this user's own under the temp folder when that cannot be written, so the platform is asked at most once a day, and the ask is given up after 3 seconds; only a user who can write to none of the three is asked every time. While a `dreamcli` command in a terminal is asking, the page waits for its answer rather than asking again. A platform with `PLATFORM_LIBRARY_LATEST` off names no release, and the page shows no banner. A source checkout, which has no `dreamlabs` installed, asks nothing.
 
 ## The flow
 

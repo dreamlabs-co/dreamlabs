@@ -23,6 +23,8 @@ const setKids = (node, key, kids) => {
 // one-arm SO-101 (the pick reply's `sides`).
 const ALL_SIDES = ["left", "right"];
 let SIDES = ALL_SIDES;
+// A camera row's source and value for No top camera (`robots.setup_cameras.BLANK`), `blank: true` in the station file.
+const NO_TOP = "blank";
 // The SO-101's arms as chosen before the pick ("How many arms?"): both, or the one side S.side names.
 const chosenSides = () => (S.side ? [S.side] : ALL_SIDES);
 // "both arms" / "the arm", for the words the page says about every arm the robot has.
@@ -846,6 +848,13 @@ function applyPick(reply) {
   if (!S.dataset) $("datasetNote").textContent = "";
   S.cams = {};
   for (const row of S.prefill.cameras) S.cams[row.name] = { ...row };
+  // No top camera: offered on an SO-101 where the platform offers it (`no_top_camera` in /api/state), for the role
+  // over the table; a saved file whose top camera is blank opens with the box ticked.
+  S.noTopRole = S.robot.body === "so101" && S.state?.no_top_camera ? S.robot.roles.find((role) => S.labels[role].kind === "head") : undefined;
+  // A blank row where it is not offered (the platform turned it off since the file was saved) waits for a camera.
+  for (const role of S.robot.roles) if (role !== S.noTopRole && S.cams[role].source === NO_TOP) S.cams[role] = { ...S.cams[role], source: "device", value: "" };
+  $("noTopBox").classList.toggle("hidden", !S.noTopRole);
+  showNoTop();
   $("shootAll").textContent = "Take pictures";
   $("shootAll").classList.add("primary");
   for (const id of ["camMissing", "typedCamBox"]) $(id).classList.add("hidden");
@@ -1409,7 +1418,24 @@ function turnCamera(cam) {
   if (S.liveOn) return liveViews();
 }
 
+// The No top camera box follows the head role's row: ticked while it is blank, with the warning beside it.
+function showNoTop() {
+  const on = !!S.noTopRole && S.cams[S.noTopRole].source === NO_TOP;
+  $("noTop").checked = on;
+  $("noTopWarn").classList.toggle("hidden", !on);
+}
+
+// Ticked, the head role's row is blank (black frames in its place, `blank: true` in the station file); cleared, the
+// role waits for a camera again. A camera given the Head role later clears it too (setCamera()).
+function setNoTop(on) {
+  const row = S.cams[S.noTopRole];
+  S.cams[S.noTopRole] = on ? { ...row, source: NO_TOP, value: NO_TOP, rotate: 0 } : { ...row, source: "device", value: "" };
+  markRoles();
+  if (S.liveOn) return liveViews();
+}
+
 function markRoles() {
+  showNoTop();
   for (const cam of S.shots) {
     const role = S.robot.roles.find((r) => holds(S.cams[r], cam));
     for (const button of cam.roleButtons) {
@@ -1674,7 +1700,9 @@ function armsLine(assigned) {
   const label = (id) => (S.scan.arms.find((d) => d.id === id) || { label: id }).label;
   return SIDES.map((side) => `${side === "left" ? "Left" : "Right"}: ${label(assigned[side])}.`).join(" ");
 }
-function camsLine() { return S.robot.roles.map((role) => `${S.labels[role].label}: ${S.cams[role].value}`).join(". "); }
+function camsLine() {
+  return S.robot.roles.map((role) => `${S.labels[role].label}: ${S.cams[role].source === NO_TOP ? "none (no top camera)" : S.cams[role].value}`).join(". ");
+}
 function homeLine(home, gripper) {
   const fmt = (s) => S.joints.map((i) => home[s][i].toFixed(0)).join(", ");
   const ends = (s) => `${gripper.ends[s].gripper_closed_deg.toFixed(0)} to ${gripper.ends[s].gripper_open_deg.toFixed(0)}`;
@@ -2024,11 +2052,21 @@ async function poll() {
   setTimeout(poll, S.gone ? 3000 : S.step >= 3 && S.step <= 5 ? 150 : 300);
 }
 
+// A newer dream library than this install (the state's `library_update`, robots.library_update): which version is
+// installed, which is out, and the command that upgrades this install; setup goes on either way.
+function showLibraryUpdate(update) {
+  $("libraryUpdate").classList.toggle("hidden", !update);
+  if (!update) return;
+  $("libraryUpdateText").textContent = `Version ${update.latest} is available. This station has ${update.installed}. Run this command on the station, then run dreamcli setup again:`;
+  $("libraryUpdateCmd").textContent = update.command;
+}
+
 async function start() {
   S.state = await api("GET", "/api/state");
   if (S.state.dataset.path) S.dataset = S.state.dataset;  // a page opened again finds the dataset the station kept
   globalThis.setupGripperSwitch = !!S.state.gripper_switch;  // the arm cards (setup_page.js) then leave the fix here
   $("agent").classList.toggle("hidden", !S.state.agent_running);
+  showLibraryUpdate(S.state.library_update);
   const c = S.state.connection;
   $("account").replaceChildren(...[["Account", S.state.credentials_path], ["Platform", c.platform_url], ["Gateway", c.gateway_url]]
     .map(([name, value]) => el("div", {}, `${name}: ${value}`)));
@@ -2150,6 +2188,7 @@ $("refDetails").onclick = () => {
   $("refDetails").textContent = open ? "Hide details" : "Show details";
 };
 $("liveViews").onclick = () => { if (!refused("liveViews")) liveViews(); };
+$("noTop").onchange = (e) => setNoTop(e.target.checked);
 $("useDataset").onclick = useDataset;
 // Continue, with or without the live views: the station opens each role's camera either way, as later steps read them.
 $("camsDone").onclick = () => {

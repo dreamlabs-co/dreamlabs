@@ -620,6 +620,21 @@ def test_from_config_raises_camera_error_when_the_device_cannot_open(monkeypatch
         cameras.CameraReader.from_config(cfg, STALE_AFTER_S, **FROM_CONFIG_ENCODING)
 
 
+def test_only_a_camera_known_by_its_usb_port_is_told_to_go_back_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A by-path device is a USB port, so the camera in another port is not found; a by-id one is found anywhere."""
+    _install_fake_cv2(monkeypatch, opened=False)
+
+    def refusal(device: str) -> str:
+        cfg = config.CameraConfig(name="top", device=device, width=640, height=480)
+        with pytest.raises(errors.CameraError) as caught:
+            cameras.CameraReader.from_config(cfg, STALE_AFTER_S, **FROM_CONFIG_ENCODING)
+        return str(caught.value)
+
+    by_port = refusal("/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0")
+    assert by_port.endswith("This camera is known by its USB port.")
+    assert "USB port" not in refusal("/dev/v4l/by-id/usb-Cam_SN1-video-index0")
+
+
 def test_from_config_opens_the_device_and_requests_size_and_fps(monkeypatch: pytest.MonkeyPatch) -> None:
     """From_config opens cv2.VideoCapture(device), asks for MJPG (V4L2's default YUYV cannot carry
     720p30 over USB 2), sets width/height/fps and keeps the rotation."""
