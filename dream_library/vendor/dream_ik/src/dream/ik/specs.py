@@ -765,9 +765,7 @@ class ServeSpec(BaseModel):
     traj_history_weight: float = 5.0  # x the three above where the chunk meets the last three commands
     # The two arms kept apart (the trajectory solve, where side_base is known): every sphere pair of the two arms at
     # least interarm_margin apart, except two gripper spheres (flange to tool point), which may overlap by up to
-    # -interarm_hand_margin: the hands may touch (a hand-over), the arms may not. In the 2026-10-17 YAM teleop
-    # replays every close approach was gripper to gripper (to 23 mm into each other on hand-overs); hand to arm kept
-    # 32 mm or more and arm to arm 45 mm or more, so the cost never fights teleop. 0 turns it off.
+    # -interarm_hand_margin: the hands may touch (a hand-over), the arms may not. 0 turns it off.
     interarm_weight: float = 2000.0
     interarm_margin: float = 0.03  # m between the two arms' collision spheres
     interarm_hand_margin: float = -0.05  # m between two gripper spheres: negative, a touch is allowed

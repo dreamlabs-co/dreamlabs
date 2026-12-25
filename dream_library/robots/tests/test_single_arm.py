@@ -197,7 +197,7 @@ def test_a_one_arm_file_with_its_wrist_and_the_table_camera_passes(tmp_path: pat
 
 
 def test_a_wrist_camera_alone_is_refused_naming_the_table_camera(tmp_path: pathlib.Path) -> None:
-    """The serve answers one arm with its wrist and the table camera only (robots #700): a wrist alone is said here."""
+    """The serve answers one arm with its wrist and the table camera only: a wrist alone is said here."""
     cfg = load(tmp_path, one_arm_file(tmp_path, "right", scene=False))
     with pytest.raises(errors.ConfigError) as refused:
         single_arm.check_cameras(cfg, ROLES)
@@ -317,7 +317,7 @@ def test_the_station_and_the_dream_client_make_the_one_arm_request(
     tmp_path: pathlib.Path, so101_embodiment: None, side: str
 ) -> None:
     """The station's one-arm embodiment and observation, through the real dream client's IK on dream-1-beta: the
-    client solves that arm alone and sends what robots #700's serve answers, that arm's pose and grip with the table
+    client solves that arm alone and sends what the serve answers, that arm's pose and grip with the table
     camera and that arm's wrist, nothing of the other arm."""
     pytest.importorskip("dream_ik", reason="dream's IK needs Python 3.11 or newer")
     import datetime

@@ -561,7 +561,7 @@ class ControlLoop:
         task: str,
         control_hz: float,
         action_horizon: int,
-        action_timeout_s: float,
+        action_timeout_s: float | None = None,
         refill_at_remaining: int | None = None,
         stale_after_s: float = 0.2,
         max_stall_ticks: int = 240,
@@ -571,6 +571,7 @@ class ControlLoop:
         max_ee_speed_m_s: float,
         max_gripper_step: float = 0.05,
         grip_force_cap: float = gripper_force.DEFAULT_CAP,
+        grip_close_snap: float = 0.0,
         kinematics: dict[str, kinematics.Kinematics] | None = None,
         trace_path: str | None = None,
         command_hz: float = 250.0,
@@ -597,7 +598,9 @@ class ControlLoop:
         @param task The language prompt sent with every observation.
         @param control_hz Tick rate.
         @param action_horizon Rows per action chunk; the checkpoint's fixed horizon.
-        @param action_timeout_s A refill older than this is late: the tick stalls and its result is discarded.
+        @param action_timeout_s Optional refill deadline, seconds: when set, a refill older than this is late (the
+            tick stalls and its result is discarded); None (the default) waits for the client's reply without
+            discarding slow chunks.
         @param refill_at_remaining None (the default) asks the client when to refill (`client.refill_due`, the
             client's execution horizon and sync/async pacing, _refill_due()); an int pins it, starting the next
             refill once the buffer holds that many rows or fewer. Tests pin it to read exact rows; a station never
@@ -613,6 +616,9 @@ class ControlLoop:
         @param grip_force_cap Gripper effort a grasp is held at, in i2rt's `gripper_eff` units (motor torque,
             not newtons); the commanded close is backed off until the measured effort sits there
             (#robots.gripper_force). 0 turns the cap off and leaves grip force to the motor PD.
+        @param grip_close_snap Near-closed deadzone threshold in `[0, 1]`: a positive gripper target strictly below
+            this threshold is snapped to `0.0` before the ramp, force cap and step clamp so thin objects close all
+            the way into contact while `grip_force_cap` regulates squeeze torque; `0.0` (default) disables snapping.
         @param kinematics Forward kinematics per arm, keyed `"left"` and `"right"` (#robots.kinematics.ArmKinematics
             on a station); None leaves the joints unclamped and the end-effector speeds NaN, for tests without a
             model.
@@ -677,6 +683,7 @@ class ControlLoop:
         self._ramp_max_rad_s = ramp_max_rad_s
         self._max_ee_speed_m_s = max_ee_speed_m_s
         self._max_gripper_step = max_gripper_step
+        self._grip_close_snap = float(grip_close_snap)
         # One cap per arm, each holding its own back-off between ticks; None when the config turned the cap off,
         # which is the only way a commanded close reaches the arms unregulated.
         self._grip_caps: dict[str, gripper_force.GripperForceCap] | None = (
@@ -757,6 +764,7 @@ class ControlLoop:
         self._failing_since_s = 0.0
         self._failure_logged: tuple[str, float] = ("", -math.inf)
         self._stall_ticks = 0
+        self._stall_waited_s = 0.0
         ## Every stall tick over the run, unlike `_stall_ticks`, which is the current burst.
         self._stall_count = 0
         # One inference log record per stall burst, like the WARNING for stale frames.
@@ -1020,10 +1028,7 @@ class ControlLoop:
             self._first_tick_s = self._first_chunk_from_s = now_s
         left = self._followers["left"].read()
         right = self._followers["right"].read()
-        for arm in self._followers.values():
-            alarm = arm.alarm()
-            if alarm is not None:
-                raise errors.SafetyStop(alarm)
+        self._check_health(cameras=False)
         frames = self._read_frames(now_s)
         if frames is None:
             self._hold()
@@ -1035,25 +1040,27 @@ class ControlLoop:
         self.video = frames
         self.tick_count += 1
         self._maybe_refill(observation, now_s)
+        after_s = await self._wait_for_refill(now_s) if not self._buffer else now_s
         if not self._buffer:
-            await self._wait_for_refill(now_s)
-        if not self._buffer:
-            self._stall(now_s)
+            if self._chunk_count > 0:
+                self._stall_waited_s += max(0.0, after_s - now_s)
+            self._stall(after_s)
             return
-        row = self._buffer.popleft()
+        row = self._snap_grip_close(self._buffer.popleft())
         self._rows_since_observation += 1
         ramped = self._ramp_toward(row, state)
-        capped = self._cap_grip_force(ramped, state, now_s)
+        capped = self._cap_grip_force(ramped, state, after_s)
         clamp = self._clamp(capped)
         if self._sys0_path is None:
-            self._commands.submit(clamp.action, now_s)
+            self._commands.submit(clamp.action, after_s)
         else:
-            self._sys0_path.submit(clamp.action, now_s, self._tracker_plans(clamp.action, now_s))
+            self._sys0_path.submit(clamp.action, after_s, self._tracker_plans(clamp.action, after_s))
         if not self._has_command_thread:
-            self._commands.once(now_s)
+            self._commands.once(after_s)
         self.steps_done += 1
         self._last_action = clamp.action
         self._stall_ticks = 0
+        self._stall_waited_s = 0.0
         self._has_logged_stall = False
         self._trace_tick(now_s, state, clamp)
         self._history.append(now_s, state, clamp.action, clamp.clamped)
@@ -1352,7 +1359,7 @@ class ControlLoop:
         self._failed_refills = 0
         elapsed_s = now_s - self._refill_started_s
         self._record_timing(elapsed_s)
-        if elapsed_s > self._action_timeout_s:
+        if self._action_timeout_s is not None and elapsed_s > self._action_timeout_s:
             _log.warning(
                 "discarding action chunk that took %.3f s, later than action_timeout_s=%.3f",
                 elapsed_s,
@@ -1541,24 +1548,81 @@ class ControlLoop:
         )
         self._log_inference(chunk, elapsed_s, due=due, skipped=skipped, discarded=None)
 
-    async def _wait_for_refill(self, now_s: float) -> None:
-        """Sync path: waits for the pending refill until its deadline, then collects it as of the tick.
+    def _check_health(self, *, cameras: bool = True) -> None:
+        """Raises on a command-thread write error, an arm safety alarm, or (when `cameras` is True) a dead camera."""
+        if self._commands.error is not None:
+            raise self._commands.error
+        for arm in self._followers.values():
+            alarm = arm.alarm()
+            if alarm is not None:
+                raise errors.SafetyStop(alarm)
+        if cameras:
+            for reader in self._cameras:
+                if not reader.is_alive():
+                    raise errors.CameraError(
+                        f"camera '{reader.name}' stopped sending pictures ({reader.error}); check its cable; "
+                        "dreamcli setup shows the cameras"
+                    )
+
+    async def _wait_for_refill(self, now_s: float) -> float:
+        """Sync path: waits for the pending refill (until its deadline when `action_timeout_s` is set), checking
+        command-thread, arm-alarm and camera-thread health between slices, then collects it as of the post-wait time.
 
         The arms hold through the wait and no rows are executed, so the chunk is installed by the
         executed-row rule from where the arm stopped.
 
-        @param now_s Monotonic tick deadline, seconds; the wait ends at `refill start + action_timeout_s`.
+        @param now_s Monotonic tick deadline, seconds; with `action_timeout_s` set, the wait ends at
+            `refill start + action_timeout_s`.
+        @return `now_s` advanced by the time spent waiting.
         """
         if self._refill is None:
-            return
-        timeout_s = max(0.0, self._refill_started_s + self._action_timeout_s - now_s)
+            return now_s
+        timeout_s = (
+            None
+            if self._action_timeout_s is None
+            else max(0.0, self._refill_started_s + self._action_timeout_s - now_s)
+        )
         self._waited_for_refill = True
         self.refill_wait_ticks.append(self.tick_count)
         waited_from_s = self._clock()
-        await asyncio.wait({self._refill}, timeout=timeout_s)
+        mono_deadline_s = None if timeout_s is None else time.monotonic() + timeout_s
+        slice_s = max(0.05, self._period_s)
+        while not self._refill.done():
+            if mono_deadline_s is not None:
+                remaining_s = mono_deadline_s - time.monotonic()
+                if remaining_s <= 0.0:
+                    await asyncio.wait({self._refill}, timeout=0.0)
+                    break
+                step_wait_s = min(slice_s, remaining_s)
+            else:
+                step_wait_s = slice_s
+            await asyncio.wait({self._refill}, timeout=step_wait_s)
+            if not self._refill.done():
+                self._check_health()
+        after_s = now_s + self._clock() - waited_from_s
         # The arms held through the wait, so the rows due during it are past when the chunk
         # is installed; the tick's own time would install them as if no time had passed.
-        self._collect_refill(now_s + self._clock() - waited_from_s)
+        self._collect_refill(after_s)
+        return after_s
+
+    def _snap_grip_close(self, action: types.Action) -> types.Action:
+        """Snaps near-closed gripper targets (`0 < g < grip_close_snap`) to `0.0` before ramp, force cap and clamp.
+
+        @param action The action popped from the chunk buffer.
+        @return `action` unchanged when `grip_close_snap <= 0` or neither arm is in `(0, grip_close_snap)`, else a new
+            #robots.types.Action with near-closed grippers set to `0.0`.
+        """
+        snap = self._grip_close_snap
+        if snap <= 0.0:
+            return action
+        lg = 0.0 if 0.0 < action.left.gripper < snap else action.left.gripper
+        rg = 0.0 if 0.0 < action.right.gripper < snap else action.right.gripper
+        if lg == action.left.gripper and rg == action.right.gripper:
+            return action
+        return types.Action(
+            left=types.ArmCommand(positions_rad=action.left.positions_rad, gripper=lg),
+            right=types.ArmCommand(positions_rad=action.right.positions_rad, gripper=rg),
+        )
 
     def _ramp_toward(self, target: types.Action, state: types.RobotState) -> types.Action:
         """Blends the target from the measured pose while a ramp runs; starts one when due.
@@ -1914,10 +1978,11 @@ class ControlLoop:
         self._stall_ticks += 1
         self._stall_count += 1
         self._episode_counts.stalls += 1
-        if self._stall_ticks > self._max_stall_ticks:
+        max_stall_s = self._max_stall_ticks * self._period_s
+        if self._stall_ticks > self._max_stall_ticks or self._stall_waited_s > max_stall_s + 1e-9:
             # The stall names what emptied the buffer when a refill failure stands, so the station's `last_error`
             # and the page say "the serve limit" or "wrong shape for this body", not "the buffer ran dry".
-            held_s = self._stall_ticks * self._period_s
+            held_s = max(self._stall_ticks * self._period_s, self._stall_waited_s)
             stopped = (
                 f"action buffer empty for {self._stall_ticks} consecutive ticks ({held_s:.2f} s), "
                 f"more than max_stall_ticks={self._max_stall_ticks}"

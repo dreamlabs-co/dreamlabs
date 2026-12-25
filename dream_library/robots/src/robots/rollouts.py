@@ -34,7 +34,14 @@ _log = logging.getLogger(__name__)
 MAX_QUEUE_BYTES = 128 * 1024 * 1024
 MIN_FREE_START_BYTES = 2 * 1024**3
 
-SETTINGS = ("max_ee_speed_m_s", "max_gripper_step", "grip_force_cap", "max_stall_ticks", "action_timeout_s")
+SETTINGS = (
+    "max_ee_speed_m_s",
+    "max_gripper_step",
+    "grip_force_cap",
+    "grip_close_snap",
+    "max_stall_ticks",
+    "action_timeout_s",
+)
 
 ## The video encoder: VP9 through PyAV's `libvpx-vp9`, BSD licensed (the wheel's H.264 encoder, x264, is GPL and is not
 ## used). `deadline=realtime` with `lag-in-frames=0` and no alternate reference frames writes every frame as soon as it

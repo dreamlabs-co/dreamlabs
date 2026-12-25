@@ -198,7 +198,7 @@ def test_a_recording_in_another_layout_is_named_before_it_is_read(
 
 
 def test_frames_are_sent_at_640x360(tmp_path: pathlib.Path) -> None:
-    """Each moment's frame goes out at 640x360, the smallest head frame a steered checkpoint's planner takes."""
+    """Each moment's frame goes out at 640x360, the smallest head frame some models take."""
     import base64
 
     import cv2

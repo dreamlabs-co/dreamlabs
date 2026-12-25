@@ -1,7 +1,7 @@
 """One arm on a station: an SO-101 whose station file names one follower, sent to the model as one arm.
 
 A station file that names one arm (`follower_l` or `follower_r` alone, SO-101 only, `robots.config.load`) runs on
-the same two-arm loop, and the request the dream client sends is a one-arm request (robots #700): nothing is stood in
+the same two-arm loop, and the request the dream client sends is a one-arm request: nothing is stood in
 for the arm or the camera the rig does not have.
 
 - Inside the station, the arm it does not have is a #ParkedArm: it reports the side's rest pose with the gripper
@@ -10,7 +10,7 @@ for the arm or the camera the rig does not have.
   client solves and sends that arm alone (`dream.client_ik.body_sides`); the observation carries nothing of the
   parked side; and the reply's one chunk is that arm's, the parked side's rows being the parked pose.
 - The cameras are the rig's own, and a one-arm station needs two (#check_cameras): its arm's wrist camera and the
-  fixed camera over the table. The serve answers one arm with exactly those two (robots #700, on dream-1-beta), the
+  fixed camera over the table. The serve answers one arm with exactly those two (on dream-1-beta), the
   way one-arm data trained; a wrist camera alone is refused there, so it is refused here first, by name.
 - The prompt goes as typed: the serve names the arm "the arm" itself, as one-arm data is labelled.
 
@@ -262,8 +262,8 @@ def fixed_role(roles: tuple[str, ...]) -> str:
 def check_cameras(app: config.AppConfig, roles: tuple[str, ...] | None = None) -> None:
     """Refuses a one-arm station file whose cameras are not the two a one-arm request is answered with.
 
-    The serve answers one arm with its wrist camera and the fixed camera over the table, and nothing else (robots
-    #700): the way one-arm data trained. Without the fixed camera it refuses the request, and with the other arm's
+    The serve answers one arm with its wrist camera and the fixed camera over the table, and nothing else:
+    the way one-arm data trained. Without the fixed camera it refuses the request, and with the other arm's
     wrist camera there is a camera the request has no place for, so both are said here, before an arm opens.
 
     @param app The parsed application config.

@@ -47,7 +47,7 @@ READ_DELAY_S = 0.001
 LOOP_DEFAULTS: dict[str, Any] = {
     "control_hz": 30.0,
     "action_horizon": 4,
-    "action_timeout_s": 1.0,
+    "action_timeout_s": None,
     "stale_after_s": 0.2,
     "max_stall_ticks": 3,
     "first_chunk_timeout_s": 120.0,
@@ -61,6 +61,7 @@ LOOP_DEFAULTS: dict[str, Any] = {
     # Off, so the rows reach the arms unregulated; the fakes report no gripper effort anyway, which is a
     # pass-through of its own. The cap has its own tests (test_gripper_force.py) and one loop test.
     "grip_force_cap": 0.0,
+    "grip_close_snap": 0.0,
     # The command path writes synchronously inside step(), one command per tick, reached whole (the run
     # window is capped at one command period), so the rows reach the arms unchanged; the
     # interpolation and the thread have their own tests.
@@ -483,7 +484,7 @@ def yam_arm(name: str, robot: FakeRobot) -> Any:
 def make_loop(
     control_hz: float = LOOP_DEFAULTS["control_hz"],
     action_horizon: int = LOOP_DEFAULTS["action_horizon"],
-    action_timeout_s: float = LOOP_DEFAULTS["action_timeout_s"],
+    action_timeout_s: float | None = LOOP_DEFAULTS["action_timeout_s"],
     stale_after_s: float = LOOP_DEFAULTS["stale_after_s"],
     max_stall_ticks: int = LOOP_DEFAULTS["max_stall_ticks"],
     first_chunk_timeout_s: float = LOOP_DEFAULTS["first_chunk_timeout_s"],
@@ -493,6 +494,7 @@ def make_loop(
     max_ee_speed_m_s: float = LOOP_DEFAULTS["max_ee_speed_m_s"],
     max_gripper_step: float = LOOP_DEFAULTS["max_gripper_step"],
     grip_force_cap: float = LOOP_DEFAULTS["grip_force_cap"],
+    grip_close_snap: float = LOOP_DEFAULTS["grip_close_snap"],
     kinematics: dict[str, Any] | None = None,
     trace_path: str | None = None,
     command_hz: float = LOOP_DEFAULTS["command_hz"],
@@ -527,6 +529,7 @@ def make_loop(
     @param max_ee_speed_m_s End-effector speed cap passed to the loop; off by default.
     @param max_gripper_step Gripper rate clamp passed to the loop; off by default.
     @param grip_force_cap Grip force cap passed to the loop; off by default.
+    @param grip_close_snap Grip close snap threshold passed to the loop; off by default.
     @param kinematics Per-arm kinematics passed to the loop; none by default, so the joints are never clamped.
     @param trace_path Trace file passed to the loop; off by default.
     @param command_hz Command write rate passed to the loop; one per tick by default (see LOOP_DEFAULTS).
@@ -574,6 +577,7 @@ def make_loop(
         max_ee_speed_m_s=max_ee_speed_m_s,
         max_gripper_step=max_gripper_step,
         grip_force_cap=grip_force_cap,
+        grip_close_snap=grip_close_snap,
         kinematics=kinematics,
         trace_path=trace_path,
         command_hz=command_hz,

@@ -15,6 +15,7 @@ import logging
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -1676,7 +1677,7 @@ def test_one_so101_arm_sends_and_gets_its_own_side_alone_on_a_model_trained_on_y
 ) -> None:
     """A body whose state names one side is a one-arm robot: the client solves that arm alone, sends its joints as
     YAM's zeros, its hand pose and grip, the scene camera under the model's role and that side's wrist, nothing of
-    the other side, and returns that side's chunk alone from a reply that answers it alone (robots #700's shape)."""
+    the other side, and returns that side's chunk alone from a reply that answers it alone."""
     from dream_ik.decode import mat_to_rot6d
 
     keys = {**connection, "checkpoint": BASE, "embodiment": one_arm_so101_body(side)}
@@ -1759,3 +1760,245 @@ def test_one_arm_runs_on_an_arm_file(connection: dict[str, Any], tmp_path: Any) 
     keys = {**connection, "checkpoint": BASE, "embodiment": one_arm_so101_body("right")}
     with ik_client(keys, str(tmp_path / "arm.json")) as client:
         assert tuple(client._ik._solver.sides) == ("right",)
+
+
+def _yam_close_arms_reply(solver: Any, apart_m: float) -> dict[str, Any]:
+    """A 48-row YAM EEF reply moving both hands from rest to `apart_m` apart midway between the two arm bases."""
+    from dream_ik.decode import mat_to_rot6d
+
+    rest = np.asarray(solver.side_rest)
+    base = np.asarray(solver.side_base)
+    pose = np.asarray(solver.fk(rest))
+    rot6 = mat_to_rot6d(pose[:, :3, :3])
+    toward = (base[1] - base[0]) / np.linalg.norm(base[1] - base[0])
+    mid = (pose[:, :3, 3] + base).mean(axis=0)
+    per_key: dict[str, Any] = {}
+    actions: dict[str, Any] = {"per_key": per_key}
+    for i, (side, sign) in enumerate((("right", -0.5), ("left", 0.5))):
+        end = mid + sign * apart_m * toward - base[i]
+        xyz = np.linspace(pose[i, :3, 3], end, ROWS)
+        per_key[f"action.{side}_eef_xyz"] = xyz.tolist()
+        per_key[f"action.{side}_eef_rot6"] = np.broadcast_to(rot6[i], (ROWS, 6)).tolist()
+        per_key[f"action.{side}_grip"] = np.full(ROWS, 0.5).tolist()
+        per_key[f"action.{side}_arm"] = np.zeros((ROWS, 6)).tolist()
+        actions[SIDES[side]] = np.column_stack([np.zeros((ROWS, 6)), np.full(ROWS, 0.5)]).tolist()
+    return actions
+
+
+def test_wait_for_ik_compiles_the_close_arms_traj_solve_upfront(
+    monkeypatch: pytest.MonkeyPatch, server: FakeDreamAPI, platform: FakePlatform
+) -> None:
+    """`wait_for_ik` compiles both the arms-apart and close-arms trajectory programs before returning, so the first
+    close-arms `get_action` mid-episode triggers no XLA compile."""
+    ik_solver = pytest.importorskip("dream_ik.solver")
+    monkeypatch.setattr("dream.input_check.checked", lambda inputs: True)
+    ik_solver._solve_traj.clear_cache()
+
+    with dream.DreamClient() as client:
+        client.policy(
+            {
+                "checkpoint": BASE,
+                "embodiment": copy.deepcopy(YAM_POSE_CONFIG),
+                "ik": {"arm": "yam", "head": "eef", "solve": "traj"},
+                "strict": True,
+            }
+        )
+        assert client.wait_for_ik(300.0) is True
+        compiled_at_warmup = ik_solver._solve_traj._cache_size()
+        assert compiled_at_warmup == 2, "both arms-apart and close-arms trajectory programs compiled during warmup"
+
+        solver = client._policy._ik._solver  # type: ignore[union-attr]
+        rest = np.asarray(solver.side_rest)
+        reply = _yam_close_arms_reply(solver, apart_m=-0.05)
+        serve_actions(server, lambda: reply)
+        frames = {f"video.{role}": FRAME_B64 for role in YAM_CAMERAS}
+        obs = {
+            "state.right_arm": rest[0].astype(np.float32),
+            "state.right_gripper": np.array([0.4], dtype=np.float32),
+            "state.left_arm": rest[1].astype(np.float32),
+            "state.left_gripper": np.array([0.4], dtype=np.float32),
+            "prompt": "hand the cup to the other arm",
+        }
+        client.set_observation(frames, obs)
+        t0 = time.perf_counter()
+        action = client.get_action()
+        elapsed_s = time.perf_counter() - t0
+
+    assert ik_solver._solve_traj._cache_size() == compiled_at_warmup, "no mid-episode XLA compile on close-arms chunk"
+    assert elapsed_s < 5.0, f"first close-arms solve took {elapsed_s:.2f} s"
+    for key in SIDES.values():
+        assert np.isfinite(np.asarray(action[key])).all()
+
+
+def test_warm_close_arms_compiles_when_an_older_solver_lacks_hands_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When paired with an older `dream_ik` whose `ChunkIK.warmup` lacks `_hands_apart`, `_warm_close_arms` compiles
+    the close-arms trajectory program at init without changing solver outputs."""
+    ik_solver = pytest.importorskip("dream_ik.solver")
+    from dream_ik.specs import SERVE
+
+    traj = SERVE.model_copy(update={"solve": "traj"})
+    warmed = ik_solver.ChunkIK("yam", "tcp", HZ)
+    plain = ik_solver.ChunkIK("yam", "tcp", HZ)
+    hands_apart = warmed._hands_apart(ROWS, -0.05)
+    rest = np.asarray(warmed.side_rest)
+
+    def legacy_warmup(self: Any, n_ticks: int, serve: Any = None) -> float:
+        targets = np.broadcast_to(np.eye(4), (len(self.sides), n_ticks, 4, 4))
+        self.solve(targets, self.side_rest)
+        if serve is not None and serve.solve == "traj":
+            self.solve_traj(targets, self.side_rest, self.side_rest, np.inf, serve)
+        return 0.0
+
+    monkeypatch.setattr(ik_solver.ChunkIK, "warmup", legacy_warmup)
+    monkeypatch.delattr(ik_solver.ChunkIK, "_hands_apart")
+
+    ik_solver._solve_traj.clear_cache()
+    warmed.warmup(ROWS, traj)
+    assert ik_solver._solve_traj._cache_size() == 1
+    client_ik._warm_close_arms(warmed, ROWS, traj)
+    assert ik_solver._solve_traj._cache_size() == 2
+    warmed_q = np.asarray(warmed.solve_traj(hands_apart, rest, rest, np.inf, traj).q_solution)
+    assert ik_solver._solve_traj._cache_size() == 2
+    plain_q = np.asarray(plain.solve_traj(hands_apart, rest, rest, np.inf, traj).q_solution)
+    np.testing.assert_array_equal(warmed_q, plain_q)
+
+
+def test_close_arms_traj_solve_keeps_the_yam_arms_apart_and_solves_quickly(
+    server: FakeDreamAPI, connection: dict[str, Any]
+) -> None:
+    """Grouped interarm cost + start-apart seeding solves both near-contact and crossing-hands YAM chunks fast while
+    keeping the arms separated by the interarm margin."""
+    pytest.importorskip("dream_ik")
+    keys = {**connection, "checkpoint": BASE, "embodiment": YAM_POSE_CONFIG, "strict": True}
+    with ik_client(keys, "yam", solve="traj") as client:
+        assert client._ik.traj_ready.wait(300)
+        solver = client._ik._solver
+        rest = np.asarray(solver.side_rest)
+        obs = yam_observation(np.broadcast_to(rest[:, None, :], (2, ROWS, 6)))
+
+        near_reply = _yam_close_arms_reply(solver, apart_m=0.14)
+        serve_actions(server, lambda: near_reply)
+        t0 = time.perf_counter()
+        near_action = client.get_action(obs)
+        near_s = time.perf_counter() - t0
+        near_joints = joints_of(near_action)
+        near_reached = tool_poses(client, near_joints)
+        near_targets = np.stack([np.asarray(near_reply["per_key"][f"action.{s}_eef_xyz"]) for s in SIDES])
+
+        client.reset_episode()
+        cross_reply = _yam_close_arms_reply(solver, apart_m=-0.08)
+        serve_actions(server, lambda: cross_reply)
+        t0 = time.perf_counter()
+        cross_action = client.get_action(obs)
+        cross_s = time.perf_counter() - t0
+        cross_joints = joints_of(cross_action)
+        hand_margin = client._ik._serve.interarm_hand_margin
+        near_depth = float(solver.interarm_depth(near_joints, hand_margin).max())
+        cross_depth = float(solver.interarm_depth(cross_joints, hand_margin).max())
+
+    assert near_s < 5.0, f"near close-arms solve took {near_s:.2f} s"
+    assert cross_s < 5.0, f"crossing close-arms solve took {cross_s:.2f} s"
+    assert np.linalg.norm(near_reached[:, -1, :3, 3] - near_targets[:, -1], axis=-1).max() < 0.05
+    assert near_depth <= client_ik.SERVE_REGION_SLACK_M + 1e-5
+    assert cross_depth <= client_ik.SERVE_REGION_SLACK_M + 1e-5
+
+
+def test_ill_conditioned_poses_and_svd_failures_fall_back_without_crashing_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    server: FakeDreamAPI,
+    connection: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Degenerate 6D rotations, non-finite poses, or `LinAlgError: SVD did not converge` never crash `get_action()`:
+    bad target rows substitute the arm's current tool pose, a `traj` failure falls back to `tick`, and a total solver
+    failure holds the current arm joints."""
+    ik_solver = pytest.importorskip("dream_ik.solver")
+    decode = pytest.importorskip("dream_ik.decode")
+    from scipy.spatial.transform import Rotation as Rot
+
+    # 1. Closed-form rotation fallback when SciPy's SVD fails inside dream_ik.
+    sample = Rot.from_euler("xyz", [0.2, -0.4, 0.7]).as_matrix()
+    real_from_matrix = Rot.from_matrix
+
+    def flaky_from_matrix(matrix: Any, *, assume_valid: bool = False) -> Any:
+        if not assume_valid:
+            raise np.linalg.LinAlgError("SVD did not converge")
+        return real_from_matrix(matrix, assume_valid=True)
+
+    with monkeypatch.context() as m:
+        m.setattr(Rot, "from_matrix", flaky_from_matrix)
+        recovered = ik_solver._rot_from_matrix(sample).as_rotvec()
+    assert np.allclose(recovered, real_from_matrix(sample).as_rotvec(), atol=1e-12)
+
+    with ik_client(connection, "metal", solve="tick") as tick_client:
+        path = joint_path(tick_client, "metal", seed=1)
+        obs = body_observation(path[:, 0])
+        good_reply = eef_reply(tick_client, path)
+        serve_actions(server, lambda: good_reply)
+        expected_tick = tick_client.get_action(obs)
+
+    caplog.set_level(logging.WARNING, logger="dream.client_ik")
+    with ik_client(connection, "metal", solve="traj") as client:
+        assert client._ik.traj_ready.wait(300)
+
+        # 2. Degenerate / non-finite tool poses and grips in the model's reply carry forward the last valid row
+        # (and row 0 seeds from the observation's current grip rather than snapping closed to 0.0).
+        bad_reply = eef_reply(client, path)
+        good_left_xyz_1 = list(bad_reply["per_key"]["action.left_eef_xyz"][1])
+        bad_reply["per_key"]["action.right_eef_rot6"][0] = [0.0] * 6
+        bad_reply["per_key"]["action.right_eef_rot6"][1] = [1.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+        bad_reply["per_key"]["action.left_eef_xyz"][2] = [float("nan"), 0.0, 0.2]
+        bad_reply["per_key"]["action.left_grip"] = [0.75] * ROWS
+        bad_reply["per_key"]["action.left_grip"][3] = float("nan")
+        obs_with_grip = {**obs, "state.right_grip": np.array([0.80], dtype=np.float32)}
+        bad_reply["per_key"]["action.right_grip"] = [float("nan")] + [0.80] * (ROWS - 1)
+        serve_actions(server, lambda: bad_reply)
+        sanitized = client.get_action(obs_with_grip)
+        for key in SIDES.values():
+            assert np.asarray(sanitized[key]).shape == (ROWS, 7)
+            assert np.isfinite(np.asarray(sanitized[key])).all()
+        assert float(np.asarray(sanitized["q_l_chunk"])[3, 6]) == pytest.approx(0.75)
+        assert float(np.asarray(sanitized["q_r_chunk"])[0, 6]) == pytest.approx(0.80)
+        left_reached_2 = tool_poses(client, joints_of(sanitized))[1, 2, :3, 3]
+        assert np.linalg.norm(left_reached_2 - np.asarray(good_left_xyz_1)) < 0.02
+
+        # 3. LinAlgError on traj solve falls back to tick solve on the same valid path.
+        client.reset_episode()
+        serve_actions(server, lambda: good_reply)
+        real_solve_chunk = decode.solve_chunk
+
+        def traj_svd_fail(
+            ik: Any, xyz: Any, rot6: Any, q_from: Any, cap: float, serve: Any, q_before: Any = None
+        ) -> Any:
+            if serve.solve == "traj":
+                raise np.linalg.LinAlgError("SVD did not converge")
+            return real_solve_chunk(ik, xyz, rot6, q_from, cap, serve, q_before)
+
+        with monkeypatch.context() as m:
+            m.setattr(decode, "solve_chunk", traj_svd_fail)
+            fallback_tick = client.get_action(obs)
+        np.testing.assert_array_equal(joints_of(fallback_tick), joints_of(expected_tick))
+        miss = np.linalg.norm(
+            tool_poses(client, joints_of(fallback_tick))[..., :3, 3] - tool_poses(client, path)[..., :3, 3], axis=-1
+        )
+        assert miss.max() < 3e-3
+
+        # 4. LinAlgError on both traj and tick holds the arm's current joints cleanly.
+        client.reset_episode()
+        with monkeypatch.context() as m:
+            m.setattr(
+                decode,
+                "solve_chunk",
+                lambda *a, **k: (_ for _ in ()).throw(np.linalg.LinAlgError("SVD did not converge")),
+            )
+            held = client.get_action(obs)
+        expected_hold = np.repeat(path[:, :1, :].astype(np.float32).astype(np.float64), ROWS, axis=1)
+        assert np.allclose(joints_of(held), expected_hold, atol=1e-6)
+        for key in SIDES.values():
+            assert np.isfinite(np.asarray(held[key])).all()
+
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "ill-conditioned or non-finite tool poses" in messages
+    assert "carrying forward last valid tool pose" in messages
+    assert "falling back to tick" in messages
+    assert "holding the current arm joints" in messages

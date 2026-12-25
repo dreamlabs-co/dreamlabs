@@ -234,3 +234,22 @@ def test_c42i_kinematics_config_is_checked(config: dict[str, Any]) -> None:
     config["kinematics"] = {"q_r_chunk": TestArm(), "q_l_chunk": TestArm()}
     with dream._open_policy(config) as client:
         assert set(client._smoother._kinematics) == {"q_r_chunk", "q_l_chunk"}
+
+
+def test_linalg_error_in_seam_join_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`LinAlgError` in `lstsq` or `solve` falls back to rest-velocity fit and joint-space blend instead of raising."""
+    rows, times = old_path(Q0)
+    plan = plan_window(Q0 + 0.03)
+    joints = seam_join.velocity_blend(*seam_join.fit_motion(rows, times), plan)
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            np.linalg, "lstsq", lambda *a, **k: (_ for _ in ()).throw(np.linalg.LinAlgError("SVD did not converge"))
+        )
+        now, vel = seam_join.fit_motion(rows, times)
+    np.testing.assert_array_equal(now, rows[-1])
+    np.testing.assert_array_equal(vel, np.zeros(rows.shape[1]))
+
+    with monkeypatch.context() as m:
+        m.setattr(np.linalg, "solve", lambda *a, **k: (_ for _ in ()).throw(np.linalg.LinAlgError("Singular matrix")))
+        assert seam_join.eef_window(rows, times, plan, joints, TestArm()) is None

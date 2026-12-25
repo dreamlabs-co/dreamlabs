@@ -185,7 +185,9 @@ def build_arm(embodiment: str, side: str, tool: str) -> _Arm:
     hi = np.array(robot.joints.upper_limits) - spec.limit_margin
     held = [names.index(j) for j in spec.held_joints]
     lo[held] = hi[held] = 0.0
-    sphere_link, sphere_local, sphere_radius = _chain_spheres(urdf, robot.links.names, spec.link_radius, urdf.base_link)
+    sphere_link, sphere_local, sphere_radius = _chain_spheres(
+        urdf, robot.links.names, spec.link_radius, urdf.base_link
+    )
     return _Arm(
         robot=robot,
         sphere_link=sphere_link,
@@ -405,7 +407,10 @@ def _interarm_shortfall(arm_a: _Arm, arm_b: _Arm, q1: jax.Array, q2: jax.Array, 
     """(Sa, Sb) m each sphere pair of the two arms is inside its margin (> 0: too close): ``hand_margin`` for a pair
     of gripper spheres (negative: the hands may touch, a hand-over), ``margin`` for every other pair."""
     ca, cb = _arm_spheres(arm_a, q1), _arm_spheres(arm_b, q2) + b_in_a
-    d = jnp.linalg.norm(ca[:, None] - cb[None], axis=-1) - arm_a.sphere_radius[:, None] - arm_b.sphere_radius[None]
+    diff = ca[:, None] - cb[None]
+    nonzero = jnp.any(diff != 0.0, axis=-1)
+    dist = jnp.where(nonzero, jnp.linalg.norm(jnp.where(nonzero[..., None], diff, 1.0), axis=-1), 0.0)
+    d = dist - arm_a.sphere_radius[:, None] - arm_b.sphere_radius[None]
     both_hands = arm_a.sphere_hand[:, None] * arm_b.sphere_hand[None] > 0
     return jnp.where(both_hands, hand_margin, margin) - d
 
@@ -423,9 +428,18 @@ def _interarm_cost(
     weight,
 ) -> jax.Array:
     """Stiff push of every sphere pair of the two arms out to its margin (``_interarm_shortfall``); ``b_in_a`` (3,)
-    is arm b's base in a's."""
+    is arm b's base in a's. One residual per sphere of arm a, the norm of its pairs' shortfalls: the same cost as one
+    per pair, in 31 rows per tick instead of 961, so each solver step is ~4x cheaper."""
     short = _interarm_shortfall(arm_a, arm_b, vals[qa], vals[qb], b_in_a, margin, hand_margin)
-    return weight * jnp.maximum(0.0, short).reshape(-1)
+    return weight * jnp.sqrt(jnp.sum(jnp.maximum(0.0, short) ** 2, axis=-1) + 1e-12)
+
+
+@jdc.jit
+def _interarm_worst(arm_a: _Arm, arm_b: _Arm, qa: jax.Array, qb: jax.Array, b_in_a: jax.Array, margin, hand_margin):
+    """(ticks,) the deepest sphere pair past its margin per tick (m; < 0: every pair clear by that much)."""
+    return jax.vmap(lambda q1, q2: _interarm_shortfall(arm_a, arm_b, q1, q2, b_in_a, margin, hand_margin).max())(
+        qa, qb
+    )
 
 
 @jdc.jit
@@ -542,10 +556,35 @@ def _tool_fk(arm: _Arm, q):
     return jaxlie.SE3(arm.robot.forward_kinematics(q)[..., arm.tool_index, :]).as_matrix()
 
 
+def _safe_orthonormal(m: np.ndarray) -> np.ndarray:
+    """(..., 3, 3) -> right-handed SO(3) matrices via Gram-Schmidt; degenerate or non-finite rows become identity."""
+    flat = np.asarray(m, dtype=np.float64).reshape(-1, 3, 3)
+    out = np.broadcast_to(np.eye(3), flat.shape).copy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        a1, a2 = flat[:, :, 0], flat[:, :, 1]
+        n1 = np.linalg.norm(a1, axis=-1, keepdims=True)
+        b1 = a1 / np.where(n1 > 1e-8, n1, 1.0)
+        a2p = a2 - (b1 * a2).sum(-1, keepdims=True) * b1
+        n2 = np.linalg.norm(a2p, axis=-1, keepdims=True)
+        b2 = a2p / np.where(n2 > 1e-8, n2, 1.0)
+        cand = np.stack([b1, b2, np.cross(b1, b2)], axis=-1)
+    ok = np.isfinite(flat).all(axis=(-2, -1)) & (n1[:, 0] > 1e-8) & (n2[:, 0] > 1e-8)
+    out[ok] = cand[ok]
+    return out.reshape(m.shape)
+
+
+def _rot_from_matrix(m: np.ndarray) -> Rot:
+    """``Rot.from_matrix`` with a closed-form fallback when LAPACK ``dgesdd`` SVD fails to converge."""
+    try:
+        return Rot.from_matrix(m)
+    except (np.linalg.LinAlgError, ValueError):
+        return Rot.from_matrix(_safe_orthonormal(m), assume_valid=True)
+
+
 def poses_to_wxyz_xyz(T: np.ndarray) -> np.ndarray:
     """(..., 4, 4) poses -> (..., 7) [qw, qx, qy, qz, x, y, z]."""
     lead = T.shape[:-2]
-    xyzw = Rot.from_matrix(T.reshape(-1, 4, 4)[:, :3, :3]).as_quat().reshape(*lead, 4)
+    xyzw = _rot_from_matrix(T.reshape(-1, 4, 4)[:, :3, :3]).as_quat().reshape(*lead, 4)
     return np.concatenate([xyzw[..., 3:], xyzw[..., :3], T[..., :3, 3]], axis=-1)
 
 
@@ -649,7 +688,27 @@ class ChunkIK:
         self.solve(targets, self.side_rest)
         if serve is not None and serve.solve == "traj":
             self.solve_traj(targets, self.side_rest, self.side_rest, np.inf, serve)
+            if serve.interarm_weight > 0 and self.side_base is not None and len(self.sides) == 2:
+                self.solve_traj(self._hands_apart(n_ticks, -0.10), self.side_rest, self.side_rest, np.inf, serve)
         return time.perf_counter() - t0
+
+    def _hands_apart(self, n_ticks: int, apart: float) -> np.ndarray:
+        """(2, n_ticks, 4, 4) rest-pose hands moved to ``apart`` m from each other (negative: past each other) along
+        the line between the bases, midway between the arms; each in its arm's base frame."""
+        base = np.asarray(self.side_base)
+        rest = np.asarray(self.side_rest)
+        pose = (
+            np.asarray(self.fk(rest))
+            if len(self._groups) == 1
+            else np.stack([self.fk(rest[i], s) for i, s in enumerate(self.sides)])
+        )
+        norm = float(np.linalg.norm(base[1] - base[0]))
+        toward = (base[1] - base[0]) / norm if norm > 1e-9 else np.array([0.0, 1.0, 0.0])
+        mid = (pose[:, :3, 3] + base).mean(axis=0)
+        targets = np.broadcast_to(pose[:, None], (2, n_ticks, 4, 4)).copy()
+        for i, sign in enumerate((-0.5, 0.5)):
+            targets[i, :, :3, 3] = mid + sign * apart * toward - base[i]
+        return targets
 
     def _max_step(self, g: _Group, speed_cap: float) -> jax.Array:
         """(dof,) rad per tick, pyroki order."""
@@ -684,7 +743,7 @@ class ChunkIK:
             Rot.from_quat(reached[..., [1, 2, 3, 0]].reshape(-1, 4)).as_matrix().reshape(*reached.shape[:-1], 3, 3)
         )
         ang_miss = np.linalg.norm(
-            Rot.from_matrix((R_reached @ np.swapaxes(targets[..., :3, :3], -1, -2)).reshape(-1, 3, 3))
+            _rot_from_matrix((R_reached @ np.swapaxes(targets[..., :3, :3], -1, -2)).reshape(-1, 3, 3))
             .as_rotvec()
             .reshape(*reached.shape[:-1], 3),
             axis=-1,
@@ -743,13 +802,22 @@ class ChunkIK:
             )
         }
         # The arm-vs-arm cost (most of the solve's time) only when the tick solve brings the arms within NEAR_M,
-        # as the obstacle cost is: teleop keeps them 17 cm apart or more (2026-10-17 YAM replays).
+        # as the obstacle cost is.
         base = self.side_base if serve.interarm_weight > 0 else None
         if base is not None and len(arms) == 2:
-            gap = _interarm_distance(
-                arms[0], arms[1], init[0], init[1], base[1] - base[0], traj["margin"], traj["hand_margin"]
+            worst = np.asarray(
+                _interarm_worst(
+                    arms[0], arms[1], init[0], init[1], base[1] - base[0], traj["margin"], traj["hand_margin"]
+                )
             )
-            base = base if float(gap) < NEAR_M else None
+            base = base if -float(worst.max()) < NEAR_M else None
+            if (
+                base is not None and (worst > 0).any()
+            ):  # the tick solve ignores the other arm, so it can drive the arms
+                ok = np.maximum.accumulate(np.where(worst > 0, -1, np.arange(len(worst))))  # into each other: start
+                init = [  # each arm there from its last tick before (the last command before tick 0), so the solve
+                    jnp.where((ok < 0)[:, None], q_last[None], q[np.maximum(ok, 0)]) for q, q_last in zip(init, last)
+                ]  # pulls the arms in, not out
         sol = _solve_traj(
             tuple(arms),
             tuple(obstacles),
@@ -764,8 +832,11 @@ class ChunkIK:
             base,
             traj,
         )
+        raw_sol = [np.asarray(q) for q in sol]
+        if not all(np.isfinite(q).all() for q in raw_sol):
+            raw_sol = [np.asarray(q) for q in init]
         q_sol = np.stack(
-            [g.to_spec(np.clip(np.asarray(q), lo_i, hi_i)) for g, q, lo_i, hi_i in zip(self._side_groups, sol, lo, hi)]
+            [g.to_spec(np.clip(q, lo_i, hi_i)) for g, q, lo_i, hi_i in zip(self._side_groups, raw_sol, lo, hi)]
         )
         max_step = self.side_max_step(speed_cap)[:, None]  # (arms, 1, dof)
         q, prev, at_cap = np.empty_like(q_sol), np.asarray(q0, dtype=q_sol.dtype), np.zeros(q_sol.shape[:2], bool)
@@ -777,7 +848,7 @@ class ChunkIK:
         reached = np.stack([self.fk(q[i], side) for i, side in enumerate(self.sides)])  # (arms, ticks, 4, 4)
         pos_miss = np.linalg.norm(reached[..., :3, 3] - targets[..., :3, 3], axis=-1)
         rel = (reached[..., :3, :3] @ np.swapaxes(targets[..., :3, :3], -1, -2)).reshape(-1, 3, 3)
-        ang_miss = np.linalg.norm(Rot.from_matrix(rel).as_rotvec(), axis=-1).reshape(pos_miss.shape)
+        ang_miss = np.linalg.norm(_rot_from_matrix(rel).as_rotvec(), axis=-1).reshape(pos_miss.shape)
         return IKResult(q=q, q_solution=q_sol, pos_miss=pos_miss, ang_miss=ang_miss, at_cap=at_cap)
 
     def solve_per_tick(self, targets: np.ndarray, q0: np.ndarray, speed_cap: float = np.inf) -> np.ndarray:

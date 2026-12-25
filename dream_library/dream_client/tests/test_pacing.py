@@ -209,3 +209,43 @@ def test_at_the_threshold_an_async_reply_still_fits_a_48_row_chunk() -> None:
     execution horizon must fit after them: 14 + 30 = 44 rows of 48."""
     lead_rows = round(pacing.SYNC_ABOVE_MS / 1e3 * pacing.ACTION_HZ)
     assert lead_rows + pacing.EXECUTION_HORIZON <= ROWS
+
+
+def test_new_session_setup_overhead_does_not_flip_pacing_to_sync(
+    long_config: dict[str, Any], server: FakeDreamAPI, observation: dict[str, Any]
+) -> None:
+    """A new session's first reply may carry one-time gateway setup overhead (`gateway_ms >> serve_infer_ms`)
+    before any motion begins; excluding that one-time overhead keeps the first chunks in async, while a slow
+    network or serve reply still flips to sync and `reset_episode()` clears the history back to async."""
+    long_config["sync_above_ms"] = 60
+
+    def with_timing(gateway_ms: int, serve_infer_ms: int) -> Any:
+        def handle(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            status, reply = server.default_reply(body)
+            reply["timing"] = {"gateway_ms": gateway_ms, "serve_infer_ms": serve_infer_ms}
+            return status, reply
+
+        return handle
+
+    with dream._open_policy(long_config) as client:
+        server.latency_s = 0.12
+        server.handler = with_timing(gateway_ms=115, serve_infer_ms=10)
+        client.get_action(observation)
+        assert client.mode == "async", "one-time new-session setup overhead must not poison pacing into sync"
+
+        # Subsequent calls on the existing session count their full round trip (no setup-overhead subtraction).
+        server.latency_s = 0.12
+        server.handler = None
+        client.get_action(observation)
+        client.get_action(observation)
+        assert client.mode == "sync"
+
+        # Resetting the episode clears the round-trip window and returns the mode to async.
+        client.reset_episode()
+        assert client.mode == "async"
+
+        # A genuinely slow network or serve on the first call (`gateway_ms` close to `serve_infer_ms`) still goes sync.
+        server.latency_s = 0.12
+        server.handler = with_timing(gateway_ms=12, serve_infer_ms=10)
+        client.get_action(observation)
+        assert client.mode == "sync"

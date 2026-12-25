@@ -13,7 +13,7 @@ import numpy as np
 from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation as Rot
 
-from .solver import ChunkIK, IKResult
+from .solver import ChunkIK, IKResult, _rot_from_matrix
 from .specs import SERVE, ServeSpec
 
 FLIP_MIN_STEP = 1e-3  # rad per tick; smaller steps are solver noise, not motion
@@ -23,10 +23,18 @@ def rot6d_to_mat(x: np.ndarray) -> np.ndarray:
     """(..., 6) rotation_6d -> (..., 3, 3): Gram-Schmidt on the two column vectors. The same map as
     the model code's rotation_6d decode (a test holds them equal)."""
     a1, a2 = x[..., :3], x[..., 3:6]
-    b1 = a1 / np.linalg.norm(a1, axis=-1, keepdims=True)
-    a2 = a2 - (b1 * a2).sum(-1, keepdims=True) * b1
-    b2 = a2 / np.linalg.norm(a2, axis=-1, keepdims=True)
-    return np.stack([b1, b2, np.cross(b1, b2)], axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        n1 = np.linalg.norm(a1, axis=-1, keepdims=True)
+        b1 = a1 / n1
+        a2 = a2 - (b1 * a2).sum(-1, keepdims=True) * b1
+        n2 = np.linalg.norm(a2, axis=-1, keepdims=True)
+        b2 = a2 / n2
+        out = np.stack([b1, b2, np.cross(b1, b2)], axis=-1)
+    bad = (~np.isfinite(out).all(axis=(-2, -1))) | (n1[..., 0] <= 1e-8) | (n2[..., 0] <= 1e-8)
+    if np.any(bad):
+        out = out.copy()
+        out[bad] = np.eye(3)
+    return out
 
 
 def mat_to_rot6d(R: np.ndarray) -> np.ndarray:
@@ -51,7 +59,7 @@ def smooth_poses(T: np.ndarray, window: int, polyorder: int) -> np.ndarray:
         return T
     R0 = T[..., :1, :3, :3]  # (..., 1, 3, 3)
     rel = np.swapaxes(R0, -1, -2) @ T[..., :3, :3]  # (..., ticks, 3, 3)
-    rv = Rot.from_matrix(rel.reshape(-1, 3, 3)).as_rotvec().reshape(*rel.shape[:-2], 3)  # (..., ticks, 3)
+    rv = _rot_from_matrix(rel.reshape(-1, 3, 3)).as_rotvec().reshape(*rel.shape[:-2], 3)  # (..., ticks, 3)
     rv = savgol_filter(rv, w, polyorder, axis=-2, mode="interp")
     out = T.copy()
     out[..., :3, :3] = R0 @ Rot.from_rotvec(rv.reshape(-1, 3)).as_matrix().reshape(rel.shape)
@@ -69,11 +77,13 @@ def extend_poses(T: np.ndarray, rows: int, k: int = 4) -> np.ndarray:
     last, back = T[..., -1, :, :], T[..., -1 - k, :, :]
     dp = (last[..., :3, 3] - back[..., :3, 3]) / k  # (..., 3)
     rel = np.swapaxes(back[..., :3, :3], -1, -2) @ last[..., :3, :3]
-    w = Rot.from_matrix(rel.reshape(-1, 3, 3)).as_rotvec().reshape(*rel.shape[:-2], 3) / k  # (..., 3) per row
+    w = _rot_from_matrix(rel.reshape(-1, 3, 3)).as_rotvec().reshape(*rel.shape[:-2], 3) / k  # (..., 3) per row
     steps = np.arange(1, rows + 1, dtype=np.float64)
     ext = np.broadcast_to(last[..., None, :, :], (*last.shape[:-2], rows, 4, 4)).copy()
     ext[..., :3, 3] = last[..., None, :3, 3] + steps[:, None] * dp[..., None, :]
-    turn = Rot.from_rotvec((steps[:, None] * w[..., None, :]).reshape(-1, 3)).as_matrix().reshape(*ext.shape[:-2], 3, 3)
+    turn = (
+        Rot.from_rotvec((steps[:, None] * w[..., None, :]).reshape(-1, 3)).as_matrix().reshape(*ext.shape[:-2], 3, 3)
+    )
     ext[..., :3, :3] = last[..., None, :3, :3] @ turn
     return np.concatenate([T, ext], axis=-3)
 

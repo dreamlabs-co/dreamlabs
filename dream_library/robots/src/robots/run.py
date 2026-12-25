@@ -83,6 +83,12 @@ SYNC_ABOVE_MS = 900.0
 ## (`dream.pacing`), and a reply may land as the last rows run.
 SYS0_SYNC_EXTRA_MS = 100.0
 
+## Near-closed gripper deadzone default on a YAM station (#robots.config.YAM_GRIP_CLOSE_SNAP): targets strictly below
+## 0.2 snap to 0.0 upstream of the start-up ramp, `GripperForceCap` and `max_gripper_step`, so thin objects close all
+## the way into contact while `GripperForceCap` caps contact torque; set `grip_close_snap: 0` in the station file to
+## turn off.
+YAM_GRIP_CLOSE_SNAP = config.YAM_GRIP_CLOSE_SNAP
+
 ## The flag that runs an arm file whose tool point nobody marked (check_tool_point()), not advised: on `dreamcli robot
 ## run`, `dreamcli robot up` (passed to `robots.station`) and `python -m robots.run`, and named only in the refusal and
 ## the customer docs' *Measure the tool center point*.
@@ -394,6 +400,7 @@ def loop_settings(app: config.AppConfig) -> dict[str, Any]:
         "max_ee_speed_m_s": app.max_ee_speed_m_s,
         "max_gripper_step": app.max_gripper_step,
         "grip_force_cap": app.grip_force_cap,
+        "grip_close_snap": app.grip_close_snap,
         "trace_path": app.trace_path,
         "command_hz": app.command_hz,
         "command_interp_max_s": app.command_interp_max_s,

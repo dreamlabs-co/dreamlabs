@@ -110,7 +110,7 @@ def test_load_shipped_example_config() -> None:
     assert cfg.task
     assert cfg.action_horizon == 48
     assert cfg.control_hz == 20.0
-    assert cfg.action_timeout_s == 3.0
+    assert cfg.action_timeout_s is None
 
 
 def test_load_accepts_os_pathlike_and_str(tmp_path: pathlib.Path) -> None:
@@ -124,13 +124,25 @@ def test_load_accepts_os_pathlike_and_str(tmp_path: pathlib.Path) -> None:
 
 
 def test_tick_rate_and_refill_deadline_default_to_the_package_values(tmp_path: pathlib.Path) -> None:
-    """`control_hz` (20) and `action_timeout_s` (3.0) are the package's numbers when the file has none."""
+    """`control_hz` (20) and `action_timeout_s` (None, disabled) are the package's defaults when the file has none;
+    an explicit `null` or positive number in the file is respected, and non-positive values are rejected."""
     cfg = load_variant(tmp_path, control_hz=None, action_timeout_s=None)
 
     assert cfg.control_hz == 20.0
-    assert cfg.action_timeout_s == 3.0
+    assert cfg.action_timeout_s is None
     assert config.AppConfig.control_hz == 20.0
-    assert config.AppConfig.action_timeout_s == 3.0
+    assert config.AppConfig.action_timeout_s is None
+    assert load_with(tmp_path, {"action_timeout_s": None}).action_timeout_s is None
+    assert load_with(tmp_path, {"action_timeout_s": 3.0}).action_timeout_s == 3.0
+    assert cfg.grip_close_snap == 0.2
+    assert load_with(tmp_path, {"grip_close_snap": 0}).grip_close_snap == 0.0
+    assert load_with(tmp_path, {"grip_close_snap": 0.15}).grip_close_snap == 0.15
+    for bad_snap in (-0.1, 1.0, 1.5, True):
+        with pytest.raises(errors.ConfigError, match="config key 'grip_close_snap'"):
+            load_with(tmp_path, {"grip_close_snap": bad_snap})
+    for bad in (0, -1.0, "3.0", math.nan, math.inf):
+        with pytest.raises(errors.ConfigError, match="config key 'action_timeout_s'"):
+            load_with(tmp_path, {"action_timeout_s": bad})
 
 
 def test_refill_at_remaining_is_gone_and_fails_by_name(tmp_path: pathlib.Path) -> None:
@@ -357,7 +369,11 @@ def test_a_stall_budget_shorter_than_one_late_reply_reads_as_the_default_and_say
     assert "config.yaml" in caplog.text
     assert load_variant(tmp_path, max_stall_ticks=60).max_stall_ticks == 60
     fast = load_variant(tmp_path, max_stall_ticks=10, control_hz=200.0)
+    assert fast.action_timeout_s is not None
     assert fast.max_stall_ticks == math.ceil(fast.action_timeout_s * 200.0) > config.MAX_STALL_TICKS
+    without_timeout = load_variant(tmp_path, action_timeout_s=None, max_stall_ticks=10)
+    assert without_timeout.action_timeout_s is None
+    assert without_timeout.max_stall_ticks == config.MAX_STALL_TICKS
 
 
 # Wrong types

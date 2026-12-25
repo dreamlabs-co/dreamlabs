@@ -101,6 +101,11 @@ class Pacer:
         """`"async"` or `"sync"`, as the median of the recent round trips decided; `"async"` before the first."""
         return self._mode
 
+    def reset(self) -> None:
+        """Clears the round-trip window and returns the mode to `"async"`, as at the start of an episode."""
+        self._recent_rtt_s.clear()
+        self._mode = ASYNC
+
     def record(self, rtt_s: float) -> None:
         """Takes one successful `get_action`'s round trip and sets the mode from the recent median, logging a change.
 

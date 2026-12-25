@@ -225,9 +225,8 @@ class TaskCheckTests(unittest.TestCase):
         self.assertEqual([line["dreamlabs"] for line in lines], [importlib.metadata.version("dreamlabs"), None])
 
     def test_a_seed_is_a_whole_number_0_or_more_and_a_bad_one_gets_usage_not_a_traceback(self):
-        """Sri's review of #2426: a negative --seed ended the example in numpy's ValueError, and `/reset ²` passed
-        str.isdigit() and then crashed int(). Every parser now takes seed_arg, and scene_layout() says what is
-        wrong."""
+        """A negative --seed ended the example in numpy's ValueError, and `/reset ²` passed str.isdigit() and then
+        crashed int(). Every parser now takes seed_arg, and scene_layout() says what is wrong."""
         self.assertEqual(seed_arg("7"), 7)
         self.assertEqual(seed_arg("0"), 0)
         for bad in ("-1", "²", "abc", "1.5", ""):

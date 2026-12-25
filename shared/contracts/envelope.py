@@ -79,9 +79,7 @@ class BadRequestReason(enum.StrEnum):
     unless its header is a `MAJOR.MINOR.PATCH` version no older than the first library that converts parts, so on such
     a checkpoint a request without the header, or whose version is of another shape, is refused too.
 
-    `INSTRUCTION_REFUSED` is the safety screens' refusal of an instruction (its words, or its words in the scene the
-    head camera shows), with the screen's reason as the detail; with `DREAMAPI_STEERING_INSTRUCTION_REFUSED` off it is
-    answered `MALFORMED` instead.
+    `INSTRUCTION_REFUSED` is answered when the instruction was refused; the detail says why.
     """
 
     MALFORMED = "malformed"

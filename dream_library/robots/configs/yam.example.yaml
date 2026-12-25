@@ -117,12 +117,11 @@ control_hz: 20
 # is rejected by name.
 action_horizon: 48
 
-# A refill started at t0 is late once now - t0 > action_timeout_s. An empty buffer waits at most
-# until that deadline; a chunk that lands later is discarded and a fresh refill starts on the
-# next due tick. This only bounds how long the loop waits; dream's own timeout_ms bounds the
-# call itself. The package default is 3.0, a wide-area round trip (about 0.6 s) and
-# its jitter with room for a slow reply.
-action_timeout_s: 3.0
+# Optional refill deadline, seconds: when set, a refill started at t0 is late once
+# now - t0 > action_timeout_s; an empty buffer waits at most until that deadline, and a chunk that
+# lands later is discarded. null (the package default) disables the loop-side discard so slower
+# first-chunk or wide-area replies land cleanly; dream's own timeout_ms still bounds the call.
+action_timeout_s: null
 
 # A camera frame older than this at the tick fails the tick (hold, log once per burst).
 stale_after_s: 0.2

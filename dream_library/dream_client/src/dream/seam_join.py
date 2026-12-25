@@ -100,7 +100,10 @@ def fit_motion(
     if count == 1:
         return rows[0].copy(), np.zeros(rows.shape[1])
     basis = np.vander(times, min(3, count), increasing=True)
-    coefficients = np.linalg.lstsq(basis, rows, rcond=None)[0]
+    try:
+        coefficients = np.linalg.lstsq(basis, rows, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return rows[-1].copy(), np.zeros(rows.shape[1])
     return coefficients[0], coefficients[1]
 
 
@@ -225,7 +228,13 @@ def solve(
         if iteration == IK_MAX_ITERATIONS:
             break
         jacobian = kinematics.jacobian(joints)
-        joints = joints + jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping, error)
+        try:
+            step = np.linalg.solve(jacobian @ jacobian.T + damping, error)
+        except np.linalg.LinAlgError:
+            return None
+        joints = joints + jacobian.T @ step
+        if not np.isfinite(joints).all():
+            return None
     if error_p > FALLBACK_RESIDUAL_M or error_r > FALLBACK_RESIDUAL_RAD:
         return None
     return joints

@@ -237,9 +237,9 @@ class DreamContractTests(unittest.TestCase):
         return env, opened
 
     def test_only_the_first_trial_after_a_reset_is_logged_fresh(self):
-        """Sri's review of #2426: the viewer runs every task in its one scene, so after `/reset 7` a second trial starts
-        where the first left the objects and was still logged `seed: 7`. It is logged `fresh: false` now, and the
-        next reset makes the scene fresh again."""
+        """The viewer runs every task in its one scene, so after `/reset 7` a second trial starts where the first left
+        the objects and was still logged `seed: 7`. It is logged `fresh: false` now, and the next reset makes the
+        scene fresh again."""
         chunk = {"q_l_chunk": [[0.2, 0, 0, 0, 0, 0, 1]], "q_r_chunk": [[0.2, 0, 0, 0, 0, 0, 1]]}
         env = YamEnv()
         self.addCleanup(env.close)

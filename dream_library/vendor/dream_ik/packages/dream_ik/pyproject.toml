@@ -43,6 +43,12 @@ dependencies = [
 [tool.hatch.metadata]
 allow-direct-references = true
 
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "../../src/dream/ik/*.py" },
+]
+
 [tool.hatch.build.targets.wheel]
 # Nothing is discovered under this directory; everything ships through force-include below.
 bypass-selection = true

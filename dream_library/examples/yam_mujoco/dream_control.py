@@ -178,8 +178,8 @@ def frame_key(name, station=False):
 
 ## Frames in every camera window, and control steps (50 ms each, simulated time) between two of them: 0.2 s apart.
 FRAMES, FRAME_EVERY_STEPS = 9, 4
-## Width x height of every frame sent, as a station sends them: the model shrinks each to 320x176 itself, and a steered
-## checkpoint's planner needs the head camera at 640x360 or larger.
+## Width x height of every frame sent, as a station sends them: the model shrinks each to 320x176 itself, and some
+## models need the head camera at 640x360 or larger.
 FRAME_SIZE = (640, 360)
 ## Seconds after a reply past which the loop stops executing the chunk and asks again: DreamAPI ends a session with no
 ## request for 10 s, so a slow machine (rendering three cameras each step) would otherwise lose the episode.

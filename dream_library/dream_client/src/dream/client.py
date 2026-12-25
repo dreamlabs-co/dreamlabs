@@ -477,6 +477,7 @@ class PolicyClient:
             if self._body is not None:
                 # Checked in the body's own parts, sent in the slots its fine-tune reads.
                 sent = _to_model(self._body, sent, self._chains)
+            was_new_session = self._session_id is None
             sent_s = time.perf_counter()
             try:
                 # The wire is schema-agnostic, so this is the one place the reply gets its type.
@@ -484,6 +485,7 @@ class PolicyClient:
             except DreamSessionExpired:
                 # The episode restarted server-side: the plan the arms were on is gone with it.
                 self._smoother.reset()
+                self._pacer.reset()
                 raise
             if self._body is not None:
                 # Before the shape checks, whose line would name the wrong cause (#_refuse_untrained_poses).
@@ -496,8 +498,23 @@ class PolicyClient:
             if not isinstance(action, dict):
                 raise DreamActionError(f"the model's reply carries no action dict, got {type(action).__name__}")
             rtt_s = time.perf_counter() - sent_s
+            # On a new session's first reply, exclude one-time gateway session-setup overhead above serve inference
+            # so initial session setup does not flip Pacer into SYNC mode for the first chunks of motion; network and
+            # serve inference latency still count in full.
+            paced_rtt_s = rtt_s
+            if was_new_session and isinstance(self._last_timing, dict):
+                gw_ms = self._last_timing.get("gateway_ms")
+                sv_ms = self._last_timing.get("serve_infer_ms")
+                if (
+                    isinstance(gw_ms, (int, float))
+                    and not isinstance(gw_ms, bool)
+                    and isinstance(sv_ms, (int, float))
+                    and not isinstance(sv_ms, bool)
+                ):
+                    setup_overhead_s = max(0.0, (float(gw_ms) - float(sv_ms)) / 1000.0)
+                    paced_rtt_s = max(0.0, rtt_s - setup_overhead_s)
             # This reply's own round trip picks the mode the loop paces its next request in.
-            self._pacer.record(rtt_s)
+            self._pacer.record(paced_rtt_s)
             slow = self._slow_watch.record(self._last_timing, time.monotonic())
             if slow is not None:
                 slow_network.warn(slow)
@@ -537,6 +554,7 @@ class PolicyClient:
             self._end_session()
             if self._smoother is not None:
                 self._smoother.reset()
+            self._pacer.reset()
         finally:
             self._lock.release()
 

@@ -55,8 +55,8 @@ SAFE_SOURCES: bool = flag_from_env("DREAM_SAFE_SOURCES", True)
 SAFE_CLASS_FILES: bool = flag_from_env("DREAM_SAFE_CLASS_FILES", False)
 
 ## Whether the station file refuses a `policy_image_size` smaller than 640x360 (`robots.config.POLICY_IMAGE_MIN_SIZE`):
-## narrower than 640 or shorter than 360 pixels. A steered checkpoint's System 2 planner reads the newest head camera
-## frame as the station sent it, misreads colours below that size, and DreamAPI can refuse such a frame `DA-4000`; this
+## narrower than 640 or shorter than 360 pixels. Some models read the newest head camera frame at the size the station
+## sent it, misread colours below that size, and DreamAPI can refuse such a frame `DA-4000`; this
 ## says so when the file is loaded, before an arm opens, rather than on the first request. Read on the station by
 ## `robots.config.load`, not by any server. `DREAM_POLICY_IMAGE_MIN` sets it (`1`/`true`/`yes`/`on` or
 ## `0`/`false`/`no`/`off`); unset or empty is on, as `DREAM_SAFE_SOURCES` is: it guards every customer's station,

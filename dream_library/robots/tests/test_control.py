@@ -929,6 +929,90 @@ def test_late_result_is_discarded_and_a_fresh_refill_starts(
     assert 0.0 not in joint_values(harness.robots["right"])[1:]
 
 
+def test_default_no_action_timeout_installs_slow_initial_and_mid_episode_chunks(
+    build: Callable[..., conftest.LoopHarness], caplog: pytest.LogCaptureFixture
+) -> None:
+    """With the default `action_timeout_s=None`, neither a 7.5 s initial chunk nor a 6.5 s mid-episode
+    chunk (whether requested in async prefetch or sync hold) is discarded or aborted by `max_stall_ticks`."""
+    client = conftest.FakeClient(horizon=48)
+    answer = client.get_action
+    delays_s = {0: 7.5, 1: 6.5, 2: 5.5}
+
+    def slow_answer(*, commanded: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        call = client.calls
+        harness.clock.now_s += delays_s.get(call, 0.8)
+        return answer(commanded=commanded)
+
+    client.get_action = slow_answer  # type: ignore[method-assign]
+    # Async prefetch on chunk 1 after 18 rows have executed, then sync on chunk 2 once empty.
+    client.refill_answer = lambda executed, remaining: remaining == 0 or (client.calls == 1 and executed >= 18)
+    harness = build(control_hz=20.0, action_horizon=48, refill_at_remaining=None, max_stall_ticks=240, client=client)
+    assert harness.loop._action_timeout_s is None
+
+    async def scenario() -> None:
+        async with harness.loop:
+            # 130 ticks span chunk 0 (48 rows, 18 run before chunk 1 prefetches and 30 run before holding for it),
+            # chunk 1's remaining 18 rows (rows 30..47, values 78..95), then chunk 2 (48 rows, values 96..143).
+            for _ in range(130):
+                await harness.loop.step(harness.clock())
+
+    with caplog.at_level(logging.INFO, logger="robots.control"):
+        asyncio.run(scenario())
+
+    assert not records_with(caplog, "discarding action chunk")
+    assert harness.loop.chunk_count >= 3
+    assert harness.loop.stall_count == 0
+    written = joint_values(harness.robots["left"])
+    # Chunk 0 row 0 (0.0), chunk 1 resumed at row 30 after the 30 rows executed during its 6.5 s flight (78.0),
+    # and chunk 2 installed whole from row 0 after its 5.5 s sync hold (96.0).
+    assert 0.0 in written and 78.0 in written and 96.0 in written
+
+
+def test_cancelling_run_interrupts_in_flight_refill_wait_without_hanging(
+    build: Callable[..., conftest.LoopHarness],
+) -> None:
+    """With `action_timeout_s=None`, stopping/cancelling `run()` while `_wait_for_refill` awaits an in-flight
+    request exits promptly without waiting for the worker thread to finish."""
+    started = threading.Event()
+    release = threading.Event()
+
+    class ParkedClient(conftest.FakeClient):
+        def get_action(self, *, commanded: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            started.set()
+            release.wait(timeout=conftest.GATE_TIMEOUT_S)
+            return super().get_action(commanded=commanded)
+
+    client = ParkedClient(horizon=4)
+    harness = build(client=client)
+    assert harness.loop._action_timeout_s is None
+
+    async def scenario() -> float:
+        async def session() -> None:
+            async with harness.loop:
+                await harness.loop.run()
+
+        task = asyncio.create_task(session())
+        try:
+            deadline_s = time.monotonic() + THREAD_WAIT_S
+            while not started.is_set() and time.monotonic() < deadline_s:
+                await asyncio.sleep(0.002)
+            assert started.is_set(), "refill never started"
+            await asyncio.sleep(0.01)
+            t0 = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - t0
+        finally:
+            release.set()
+            await wait_for_refill_task()
+
+    cancel_elapsed_s = asyncio.run(scenario())
+
+    assert cancel_elapsed_s < 0.5
+    assert client.closed
+
+
 def test_late_prefetch_keeps_draining_the_current_chunk(
     build: Callable[..., conftest.LoopHarness], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2846,3 +2930,121 @@ def test_a_text_without_a_code_line_gets_no_run_note() -> None:
         errors.with_run_note("line\nWhy:  w\nCode: DA-2000 pool_full", "the run stopped")
         == "line\nWhy:  w\nRun:  the run stopped\nCode: DA-2000 pool_full"
     )
+
+
+def test_grip_close_snap_closes_near_zero_targets_while_preserving_force_cap_and_open_targets(
+    build: Callable[..., conftest.LoopHarness],
+) -> None:
+    """With `grip_close_snap=0.2` (YAM stations), a near-closed `0.12` target snaps to `0.0` so thin objects close
+    into contact, targets `>= 0.2` pass untouched (`0.25 -> 0.25`), and `GripperForceCap` still caps contact."""
+    # Free motion (zero effort): 0.12 snaps to 0.0, 0.25 passes through as 0.25.
+    free_client = _FlatClient(horizon=2, values=[0.12, 0.25])
+    free_harness = build(
+        control_hz=10.0,
+        action_horizon=2,
+        refill_at_remaining=0,
+        client=free_client,
+        grip_force_cap=0.65,
+        grip_close_snap=0.2,
+        max_gripper_step=1.0,
+        robots=_capped_robots(0.0),
+    )
+
+    async def run_free() -> None:
+        async with free_harness.loop:
+            for tick in range(4):
+                await free_harness.loop.step(tick * 0.1)
+
+    asyncio.run(run_free())
+    free_grips = [float(cmd[6]) for cmd in free_harness.robots["left"].commands[:4]]
+    np.testing.assert_allclose(free_grips, [0.0, 0.0, 0.25, 0.25])
+
+    # Contact (high effort on stalled jaw at 0.5): 0.12 snaps to 0.0, then GripperForceCap backs off to the cap floor.
+    contact_client = _FlatClient(horizon=2, values=[0.12])
+    contact_harness = build(
+        control_hz=10.0,
+        action_horizon=2,
+        client=contact_client,
+        grip_force_cap=2.0,
+        grip_close_snap=0.2,
+        max_gripper_step=1.0,
+        robots=_capped_robots(10.0),
+    )
+
+    async def run_contact() -> None:
+        async with contact_harness.loop:
+            await contact_harness.loop.step(0.0)
+
+    asyncio.run(run_contact())
+    floor = 0.5 - 2.0 / gripper_force.DEFAULT_STIFFNESS
+    assert float(contact_harness.robots["left"].commands[0][6]) == pytest.approx(floor)
+
+
+def test_long_request_timeout_after_first_chunk_stops_at_wall_clock_stall_budget(
+    build: Callable[..., conftest.LoopHarness],
+) -> None:
+    """With `action_timeout_s=None`, a dead link whose `get_action()` times out after 15 s stops at once once the
+    empty-buffer wall time passes `max_stall_ticks / control_hz` (12 s at 240 ticks / 20 Hz) rather than repeating
+    240 fifteen-second timeouts."""
+    client = conftest.FakeClient(horizon=4)
+    answer = client.get_action
+
+    def fail_after_first(*, commanded: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if client.calls == 0:
+            return answer(commanded=commanded)
+        harness.clock.now_s += 15.0
+        raise dream.DreamTimeout("timed out after 15000 ms")
+
+    client.get_action = fail_after_first  # type: ignore[method-assign]
+    harness = build(control_hz=20.0, action_horizon=4, refill_at_remaining=0, max_stall_ticks=240, client=client)
+
+    async def scenario() -> None:
+        async with harness.loop:
+            for _ in range(4):
+                await harness.loop.step(harness.clock())
+                harness.clock.now_s += 0.05
+            # Buffer is now empty; this tick waits 15 s on the failing refill (> 12 s budget) and stops immediately.
+            await harness.loop.step(harness.clock())
+
+    with pytest.raises(errors.ControlLoopError, match="more than max_stall_ticks=240"):
+        asyncio.run(scenario())
+    assert harness.loop.stall_count == 1
+
+
+def test_arm_alarm_during_in_flight_refill_wait_aborts_promptly(
+    build: Callable[..., conftest.LoopHarness],
+) -> None:
+    """While `_wait_for_refill` awaits a slow request with `action_timeout_s=None`, an arm safety alarm trips within
+    one health-check slice instead of waiting out the full request."""
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowClient(conftest.FakeClient):
+        def get_action(self, *, commanded: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            started.set()
+            release.wait(timeout=conftest.GATE_TIMEOUT_S)
+            return super().get_action(commanded=commanded)
+
+    harness = build(control_hz=20.0, action_horizon=4, client=SlowClient(horizon=4))
+
+    async def scenario() -> float:
+        async def trigger_alarm() -> None:
+            while not started.is_set():
+                await asyncio.sleep(0.002)
+            await asyncio.sleep(0.02)
+            harness.arms["left"]._driver.alarm = lambda: "motor 2 over temp"
+
+        async with harness.loop:
+            t0 = time.monotonic()
+            alarm_task = asyncio.create_task(trigger_alarm())
+            try:
+                with pytest.raises(errors.SafetyStop, match="motor 2 over temp"):
+                    await harness.loop.step(0.0)
+                return time.monotonic() - t0
+            finally:
+                release.set()
+                await alarm_task
+                await wait_for_refill_task()
+
+    elapsed_s = asyncio.run(scenario())
+    assert elapsed_s < 0.5

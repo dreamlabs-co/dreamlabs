@@ -23,7 +23,7 @@ cameras:
 task: "pick up the cup and place it on the plate"
 control_hz: 20
 action_horizon: 48
-action_timeout_s: 3.0
+action_timeout_s: null
 stale_after_s: 0.2
 max_stall_ticks: 240
 first_chunk_timeout_s: 120.0
@@ -105,6 +105,7 @@ APP_KEYS = frozenset(
         "max_ee_speed_m_s",
         "max_gripper_step",
         "grip_force_cap",
+        "grip_close_snap",
         "trace_path",
         "inference_log_path",
         "policy_image_size",
@@ -133,8 +134,12 @@ APP_KEYS = frozenset(
 ## reads it.
 DEFAULT_TRACE_PATH = "~/.dreamlabs/last-run.csv"
 ## The smallest `policy_image_size` the station file takes while `station.POLICY_IMAGE_MIN` is on, `(width, height)`:
-## the head camera size a steered model's System 2 planner needs, and the default (`AppConfig.policy_image_size`).
+## the smallest head camera size DreamAPI accepts for some models, and the default (`AppConfig.policy_image_size`).
 POLICY_IMAGE_MIN_SIZE: tuple[int, int] = (640, 360)
+## Near-closed gripper deadzone default on a YAM station (`AppConfig.grip_close_snap`): targets in `(0, 0.2)` snap to
+## `0.0` upstream of the start-up ramp, `GripperForceCap` and `max_gripper_step` so thin objects close all the way into
+## contact while `GripperForceCap` caps contact torque; `0.0` on other bodies and when set to `0` in the station file.
+YAM_GRIP_CLOSE_SNAP = 0.2
 
 ## Keys of the optional `rollouts` mapping.
 _ROLLOUTS_KEYS = frozenset({"enabled", "dir", "robot_name"})
@@ -241,6 +246,9 @@ SO101_REST_RAD: dict[str, tuple[float, ...]] = {
 }
 ## A `max_stall_ticks` under one late reply reads as this: at 10, one late reply ends an SO-101 run.
 MAX_STALL_TICKS = 240
+## Smallest stall window, seconds, a station file's `max_stall_ticks` may hold the arms for when `action_timeout_s` is
+## unset: older `dreamcli setup` releases wrote `max_stall_ticks: 10` (0.5 s at 20 Hz), shorter than one retry hold.
+MIN_STALL_S = 3.0
 ## Where an SO-101's serial port must be named from: a `/dev/ttyACM*` name changes when a cable is replugged, so the
 ## two arms could swap.
 SERIAL_BY_ID_PREFIX = "/dev/serial/by-id/"
@@ -528,12 +536,13 @@ class AppConfig:
       plan at two thirds speed, the safer pace on a wide-area link and around people. #MAKERS_CONTROL_HZ on a
       Makers Arm, #METAL_CONTROL_HZ on a Metal arm and #SO101_CONTROL_HZ on an SO-101, 20 as well.
     - action_horizon: The checkpoint's chunk length; declared in the embodiment before the first call.
-    - action_timeout_s: A refill older than this is late and its result is discarded; 3 s by default, room for a
-      wide-area round trip and its jitter.
+    - action_timeout_s: Optional refill deadline, seconds: when set, a refill older than this is late and its result
+      is discarded; None by default, so a slower first-chunk or wide-area reply is not discarded and the dream
+      client's own request timeout bounds the call.
     - stale_after_s: A frame older than this fails the tick.
     - max_stall_ticks: Consecutive empty-buffer ticks tolerated before the loop stops, once the first chunk
-      has landed; a file's value shorter than `action_timeout_s` reads as #MAX_STALL_TICKS (more when
-      that is still shorter), with a warning.
+      has landed; a file's value shorter than `action_timeout_s` (or #MIN_STALL_S when unset) reads as
+      #MAX_STALL_TICKS (more when that is still shorter), with a warning.
     - first_chunk_timeout_s: Seconds after the first tick by which the first chunk must have landed; until
       then a warming pool is waited out at the pace DreamAPI asks for and no stall is counted.
     - ramp_s: Seconds over which the arms blend from their measured pose into the first target
@@ -547,6 +556,9 @@ class AppConfig:
       not newtons); the loop backs the commanded close off until the measured effort sits there
       (`robots.gripper_force`). 0 disables the cap and hands grip force back to the motor
       PD, which is when `sdk_gripper_force_limit` is worth turning on.
+    - grip_close_snap: Near-closed gripper deadzone in `[0, 1)`: targets strictly between `0` and this threshold snap
+      to `0.0` upstream of the ramp, force cap and step clamp (`0.2` by default on a YAM, `0.0` on other bodies; `0`
+      disables snapping).
     - trace_path: CSV file each run writes one row per commanded tick to, a leading `~` expanded, with the model's
       inputs kept beside it once a second (`robots.control.trace_inputs_dir()`), what `dreamcli robot report` reads.
       Each run replaces the last one's, so it holds one run. On by default (#DEFAULT_TRACE_PATH); None (`null` in the
@@ -601,8 +613,9 @@ class AppConfig:
     ## 20 Hz plays the checkpoint's 30 Hz rows at two thirds speed: the safer pace on a wide-area link and around
     ## people; a station file may name another rate.
     control_hz: float = 20.0
-    ## Three seconds: a wide-area round trip (about 0.6 s) and its jitter, with room for a slow reply.
-    action_timeout_s: float = 3.0
+    ## None: no loop-side refill discard timeout by default, so a slower first-chunk or wide-area reply is not
+    ## thrown away; the dream client's own request timeout bounds the call. A positive number sets a deadline.
+    action_timeout_s: float | None = None
     ## Two minutes: a serve takes about a minute to boot, and the arms rest until it answers.
     first_chunk_timeout_s: float = 120.0
     ## Two seconds from rest into the first target, what a YAM station ramps over.
@@ -613,6 +626,8 @@ class AppConfig:
     max_gripper_step: float = 0.05
     ## 0.65: a cap at 1.5 crushes cups, 2.0 grips harder than any task needs (`robots.gripper_force.DEFAULT_CAP`).
     grip_force_cap: float = gripper_force.DEFAULT_CAP
+    ## Near-closed deadzone in `[0, 1)`: `load()` defaults a YAM to #YAM_GRIP_CLOSE_SNAP (`0.2`), others to `0.0`.
+    grip_close_snap: float = 0.0
     ## A CSV of the last run, one row per commanded tick (`robots.control.trace_columns()`), for `dreamcli robot
     ## report`; None = off.
     trace_path: str | None = dataclasses.field(default_factory=lambda: os.path.expanduser(DEFAULT_TRACE_PATH))
@@ -774,7 +789,7 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
     _check_blank_cameras(cameras, body)
     default_hz = {"makers": MAKERS_CONTROL_HZ, "metal": METAL_CONTROL_HZ, "so101": SO101_CONTROL_HZ}
     control_hz = _read_positive_float(raw, "control_hz", "", default=default_hz.get(body, AppConfig.control_hz))
-    action_timeout_s = _read_positive_float(raw, "action_timeout_s", "", default=AppConfig.action_timeout_s)
+    action_timeout_s = _read_optional_positive_float(raw, "action_timeout_s", "", default=AppConfig.action_timeout_s)
     warn_c, stop_c = _read_motor_temps(raw, body)
     single_arm = _read_single_arm(raw, body)
     arms = {
@@ -793,6 +808,11 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
         raise errors.ConfigError(
             f"config key 'execution_horizon' ({execution_horizon}) must not exceed 'action_horizon' ({action_horizon})"
         )
+    grip_close_snap = _read_non_negative_float(
+        raw, "grip_close_snap", "", default=YAM_GRIP_CLOSE_SNAP if body == "yam" else 0.0
+    )
+    if grip_close_snap >= 1.0:
+        raise errors.ConfigError(f"config key 'grip_close_snap' must be in [0, 1), got {grip_close_snap:g}")
     return AppConfig(
         body=body,
         custom=custom,
@@ -816,6 +836,7 @@ def load(path: str | os.PathLike[str]) -> AppConfig:
         ramp_max_rad_s=_read_positive_float(raw, "ramp_max_rad_s", "", default=AppConfig.ramp_max_rad_s),
         max_gripper_step=_read_positive_float(raw, "max_gripper_step", "", default=AppConfig.max_gripper_step),
         grip_force_cap=_read_non_negative_float(raw, "grip_force_cap", "", default=AppConfig.grip_force_cap),
+        grip_close_snap=grip_close_snap,
         trace_path=_read_optional_path(raw, "trace_path")
         if "trace_path" in raw
         else os.path.expanduser(DEFAULT_TRACE_PATH),
@@ -1443,8 +1464,8 @@ def _check_policy_image_size(size: tuple[int, int]) -> tuple[int, int]:
     min_width, min_height = POLICY_IMAGE_MIN_SIZE
     if station.POLICY_IMAGE_MIN and (size[0] < min_width or size[1] < min_height):
         raise errors.ConfigError(
-            f"config key 'policy_image_size' is {size[0]}x{size[1]}, smaller than {min_width}x{min_height}: a "
-            "steered model's planner reads the head camera at this size and misreads colours below it, and the API "
+            f"config key 'policy_image_size' is {size[0]}x{size[1]}, smaller than {min_width}x{min_height}: "
+            "some models read the head camera at this size and misread colours below it, and the API "
             f"can refuse it; set policy_image_size: {min_width}x{min_height} (the model shrinks every frame itself, "
             "so it sees no difference)"
         )
@@ -1555,20 +1576,26 @@ def _read_int(section: dict[str, Any], key: str, path: str, minimum: int, defaul
     return int(value)
 
 
-def _read_stall_ticks(raw: dict[str, Any], path: str, control_hz: float, action_timeout_s: float) -> int:
+def _read_stall_ticks(raw: dict[str, Any], path: str, control_hz: float, action_timeout_s: float | None) -> int:
     ticks = _read_int(raw, "max_stall_ticks", "", minimum=0)
-    if ticks / control_hz >= action_timeout_s:
+    min_s = MIN_STALL_S if action_timeout_s is None else action_timeout_s
+    if ticks / control_hz >= min_s:
         return ticks
-    floor = max(MAX_STALL_TICKS, math.ceil(action_timeout_s * control_hz))
+    floor = max(MAX_STALL_TICKS, math.ceil(min_s * control_hz))
+    why = (
+        f"less than {MIN_STALL_S:g} s"
+        if action_timeout_s is None
+        else f"less than one late reply (action_timeout_s={action_timeout_s:g})"
+    )
     _log.warning(
-        "%s: max_stall_ticks %d holds the arms %.2f s at %g Hz, less than one late reply (action_timeout_s=%g), so "
+        "%s: max_stall_ticks %d holds the arms %.2f s at %g Hz, %s, so "
         "one slow answer would end a run; an older dreamcli setup wrote it. Using %d; set max_stall_ticks to %d in "
         "the file to stop this message",
         path,
         ticks,
         ticks / control_hz,
         control_hz,
-        action_timeout_s,
+        why,
         floor,
         floor,
     )

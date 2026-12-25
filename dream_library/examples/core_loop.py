@@ -17,7 +17,7 @@ import cv2
 import dream
 import numpy as np
 
-FRAME_SIZE = (640, 360)  # 16:9 width x height (planner reads 640x360; action head downscales to 320x176)
+FRAME_SIZE = (640, 360)  # 16:9 width x height (sent at 640x360; the model downscales to 320x176)
 CHUNK_KEYS = ("q_r_chunk", "q_l_chunk")
 CAMERA_HZ = 5.0  # frames per second the dream client keeps for the model (its `obs_fps` default); it drops the rest
 

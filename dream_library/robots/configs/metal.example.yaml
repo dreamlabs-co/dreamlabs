@@ -86,7 +86,7 @@ task: "pick up the cup and place it on the plate"
 # each target at no more than 120 deg/s per motor.
 control_hz: 20
 action_horizon: 48
-action_timeout_s: 3.0
+action_timeout_s: null
 stale_after_s: 0.2
 max_stall_ticks: 240
 first_chunk_timeout_s: 120.0

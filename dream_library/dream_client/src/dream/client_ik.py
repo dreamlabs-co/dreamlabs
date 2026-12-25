@@ -35,7 +35,7 @@ One arm: a body whose embodiment's `state` names the parts of one side only (`ri
 robot (#body_sides). The client then solves that arm alone, on a one-side copy of dream's arm spec (#one_side), sends
 that side's state and tool pose and nothing for the other, reads only that side's answer, and sends a model trained
 on YAM arms its scene camera and that side's wrist camera, not the other wrist (#camera_slots). That is the one-arm
-request the serve answers on a checkpoint trained for it (robots #700): nothing is stood in for the missing arm.
+request the serve answers on a checkpoint trained for it: nothing is stood in for the missing arm.
 """
 
 import logging
@@ -251,7 +251,9 @@ class ClientIK:
             self._solver.warmup(WARMUP_ROWS, self._tick)
             threading.Thread(target=self._warm_traj, name="dream-client-ik-traj-warmup").start()
         else:
-            self._solver.warmup(WARMUP_ROWS, self._tick if self.head == "joint" else self._serve)
+            serve = self._tick if self.head == "joint" else self._serve
+            self._solver.warmup(WARMUP_ROWS, serve)
+            _warm_close_arms(self._solver, WARMUP_ROWS, serve)
             self.traj_ready.set()
         self._fk(self._solver.side_rest)
         for i, side in enumerate(self._solver.sides):  # the fence's forward kinematics of one arm's chunk (#fence)
@@ -259,10 +261,11 @@ class ClientIK:
                 self._solver.fk(np.repeat(self._solver.side_rest[i][None], WARMUP_ROWS, axis=0), side)
 
     def _warm_traj(self) -> None:
-        """Compile the `traj` solve (on #__init__'s thread), then set #traj_ready; a failure is logged and the client
-        stays on `tick`."""
+        """Compile the `traj` solve (on #__init__'s thread), its close-arms program included, then set #traj_ready;
+        a failure is logged and the client stays on `tick`."""
         try:
             self._solver.warmup(WARMUP_ROWS, self._serve)
+            _warm_close_arms(self._solver, WARMUP_ROWS, self._serve)
         except Exception:  # noqa: BLE001 - the loop keeps running on tick; say why traj never came
             _log.exception("the traj IK solve failed to compile; solving with tick")
             return
@@ -448,13 +451,98 @@ class ClientIK:
             skips.append(skip)
             starts.append(start)
             befores.append(before)
+        start_joints = np.stack([self.wires[side].spec(start) for side, start in zip(sides, starts, strict=True)])
+        # The motion the arm is on as the chunk takes over, the two rows before, newest first, for the `traj` solve
+        # (the `tick` solve reads none): `[arms, 2, joints]`.
+        before_joints = np.stack(
+            [np.stack([self.wires[side].spec(b) for b in before]) for side, before in zip(sides, befores, strict=True)]
+        )
+        raw_xyz, raw_rot6 = self._sanitize_targets(
+            np.stack([parts[f"{side}_eef_xyz"] for side in sides]),
+            np.stack([parts[f"{side}_eef_rot6"] for side in sides]),
+            start_joints,
+        )
+        solved = self._solve_targets(raw_xyz, raw_rot6, skips, start_joints, before_joints, count)
+        out = _arm_reply(action)
+        for i, (side, skip, start) in enumerate(zip(sides, skips, starts, strict=True)):
+            rows = solved[i, : count - skip][:, self.wires[side].free]
+            joints = np.concatenate([np.repeat(start[None], skip, axis=0), rows])
+            grip = _sanitize_grip(parts[f"{side}_grip"], _initial_grip(observation, side))
+            out[SIDES[side][0]] = np.column_stack([joints, grip])
+        return out
+
+    def _sanitize_targets(
+        self,
+        raw_xyz: npt.NDArray[np.float64],
+        raw_rot6: npt.NDArray[np.float64],
+        start_joints: npt.NDArray[np.float64],
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Forward-fills non-finite positions or degenerate 6D rotations from the nearest preceding valid row
+        (seeded at row 0 from the arm's current tool pose at `start_joints`)."""
+        xyz_ok = np.isfinite(raw_xyz).all(axis=-1)
+        rot_ok = _valid_rot6(raw_rot6)
+        if xyz_ok.all() and rot_ok.all():
+            return raw_xyz, raw_rot6
+        _log.warning(
+            "ill-conditioned or non-finite tool poses in reply; carrying forward last valid tool pose on bad rows"
+        )
+        anchor = self._fk(start_joints)
+        xyz, rot6 = raw_xyz.copy(), raw_rot6.copy()
+        for i in range(len(self._solver.sides)):
+            if not xyz_ok[i].all():
+                prev_xyz = anchor[i, :3, 3]
+                for r in range(xyz.shape[1]):
+                    if xyz_ok[i, r]:
+                        prev_xyz = xyz[i, r]
+                    else:
+                        xyz[i, r] = prev_xyz
+            if not rot_ok[i].all():
+                prev_rot6 = self._decode.mat_to_rot6d(anchor[i, :3, :3])
+                for r in range(rot6.shape[1]):
+                    if rot_ok[i, r]:
+                        prev_rot6 = rot6[i, r]
+                    else:
+                        rot6[i, r] = prev_rot6
+        return xyz, rot6
+
+    def _solve_targets(
+        self,
+        raw_xyz: npt.NDArray[np.float64],
+        raw_rot6: npt.NDArray[np.float64],
+        skips: list[int],
+        start_joints: npt.NDArray[np.float64],
+        before_joints: npt.NDArray[np.float64],
+        count: int,
+    ) -> npt.NDArray[np.float64]:
+        """Solves `raw_xyz` and `raw_rot6` to `[arms, rows, dof]`, falling back to `tick` or holding `start_joints`."""
+        serve = self._solve_spec()
+        try:
+            return self._run_solve(raw_xyz, raw_rot6, skips, start_joints, before_joints, serve)
+        except np.linalg.LinAlgError as exc:
+            if serve.solve == "traj":
+                _log.warning("the traj IK solve failed on this chunk (%s); falling back to tick", exc)
+                try:
+                    return self._run_solve(raw_xyz, raw_rot6, skips, start_joints, before_joints, self._tick)
+                except np.linalg.LinAlgError as tick_exc:
+                    exc = tick_exc
+            _log.warning("the IK solve failed on this chunk (%s); holding the current arm joints", exc)
+            safe_start = np.where(np.isfinite(start_joints), start_joints, np.asarray(self._solver.side_rest))
+            return np.repeat(safe_start[:, None, :], count, axis=1)
+
+    def _run_solve(
+        self,
+        raw_xyz: npt.NDArray[np.float64],
+        raw_rot6: npt.NDArray[np.float64],
+        skips: list[int],
+        start_joints: npt.NDArray[np.float64],
+        before_joints: npt.NDArray[np.float64],
+        serve: Any,
+    ) -> npt.NDArray[np.float64]:
+        """Filters over the whole chunk, cuts and pads from each clock row, clamps `reach`, and runs `solve_chunk`."""
         # dream's filter over the whole chunk first: it is centred, so filtering after the cut below would bend the
         # last rows kept toward the padding.
         poses = self._decode.smooth_poses(
-            self._decode.head_poses(
-                np.stack([parts[f"{side}_eef_xyz"] for side in sides]),
-                np.stack([parts[f"{side}_eef_rot6"] for side in sides]),
-            ),
+            self._decode.head_poses(raw_xyz, raw_rot6),
             self._smooth.smooth_window,
             self._smooth.smooth_polyorder,
         )  # (arms, rows, 4, 4)
@@ -462,31 +550,22 @@ class ClientIK:
         # The `tick` solve is causal, so a hold at the last pose never changes the rows kept. The `traj` solve sees the
         # whole chunk, so a hold brakes the rows before it (on a YAM, the last ~10 executed rows at ~70% of the
         # plan's speed); with `traj` the pad continues the chunk's last motion instead.
-        serve = self._solve_spec()
         padded = np.stack(
             [_pad(self._decode, poses[i], skip, serve.solve == "traj") for i, skip in enumerate(skips)]
         )  # (arms, rows, 4, 4)
         xyz = padded[..., :3, 3].copy()  # (arms, rows, 3)
-        for i, side in enumerate(sides):
+        for i, side in enumerate(self._solver.sides):
             if side in self.reach:
                 xyz[i, :, :2] = clamp_to_reach(xyz[i, :, :2], self.reach[side])
         rot6 = self._decode.mat_to_rot6d(padded[..., :3, :3])
-        start_joints = np.stack([self.wires[side].spec(start) for side, start in zip(sides, starts, strict=True)])
-        # The motion the arm is on as the chunk takes over, the two rows before, newest first, for the `traj` solve
-        # (the `tick` solve reads none): `[arms, 2, joints]`.
-        before_joints = np.stack(
-            [np.stack([self.wires[side].spec(b) for b in before]) for side, before in zip(sides, befores, strict=True)]
-        )
         # np.inf: no cap of the client's own, so the arm spec's per-joint speed caps are the cap.
         solved, _ = self._decode.solve_chunk(
             self._solver, xyz, rot6, start_joints, np.inf, serve, q_before=before_joints
         )
-        out = _arm_reply(action)
-        for i, (side, skip, start) in enumerate(zip(sides, skips, starts, strict=True)):
-            rows = solved[i, : count - skip][:, self.wires[side].free]
-            joints = np.concatenate([np.repeat(start[None], skip, axis=0), rows])
-            out[SIDES[side][0]] = np.column_stack([joints, parts[f"{side}_grip"]])
-        return out
+        solved_arr = np.asarray(solved, dtype=np.float64)
+        if not np.isfinite(solved_arr).all():
+            raise np.linalg.LinAlgError("non-finite IK joint solution")
+        return solved_arr
 
     def fence(self, key: str, rows: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         """One arm's chunk as the loop runs it, held where it would leave its reach area or its region.
@@ -667,7 +746,7 @@ def camera_slots(
     """Which of the model's camera roles each of the body's cameras fills, by slot.
 
     A one-arm body (#body_sides) fills the model's roles less the wrist camera of the arm it does not have: the
-    serve reads such a request with that wrist left out (robots #700).
+    serve reads such a request with that wrist left out.
 
     @param roles The body's camera roles.
     @param model_roles The camera roles the model reads.
@@ -1027,3 +1106,70 @@ def _pad(decode: Any, poses: npt.NDArray[np.float64], skip: int, continue_motion
     if continue_motion and len(kept) > 1:  # one row has no motion to continue
         return np.asarray(decode.extend_poses(kept, skip))
     return np.concatenate([kept, np.repeat(poses[-1:], skip, axis=0)])
+
+
+def _initial_grip(observation: Mapping[str, Any], side: str) -> float:
+    """Best finite `[0, 1]` starting grip in `observation` for `side`, or `0.5` when unavailable."""
+    for key in (f"state.{side}_grip", f"state.{side}_gripper", f"state.arm_{side[0]}.gripper"):
+        raw = observation.get(key)
+        if raw is None:
+            continue
+        arr = np.asarray(raw)
+        if arr.size == 1 and arr.dtype.kind in ("i", "u", "f"):
+            val = float(arr.reshape(-1)[0])
+            if np.isfinite(val) and 0.0 <= val <= 1.0:
+                return val
+    return 0.5
+
+
+def _sanitize_grip(grip: npt.NDArray[np.float64], seed: float) -> npt.NDArray[np.float64]:
+    """Forward-fills non-finite grip rows from the nearest preceding finite row (seeded at row 0 from `seed`)."""
+    if np.isfinite(grip).all():
+        return grip
+    cleaned = grip.copy()
+    prev = seed
+    for r in range(cleaned.shape[0]):
+        if bool(np.isfinite(cleaned[r]).all()):
+            prev = float(cleaned[r].reshape(-1)[0])
+        else:
+            cleaned[r] = prev
+    return cleaned
+
+
+def _valid_rot6(rot6: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+    """`[arms, rows]` True where a 6D rotation's two 3-vectors are finite, non-zero and not collinear."""
+    finite = np.isfinite(rot6).all(axis=-1)
+    a1, a2 = rot6[..., :3], rot6[..., 3:6]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        n1 = np.linalg.norm(a1, axis=-1, keepdims=True)
+        b1 = a1 / np.where(n1 > 1e-8, n1, 1.0)
+        a2p = a2 - (b1 * a2).sum(axis=-1, keepdims=True) * b1
+        n2 = np.linalg.norm(a2p, axis=-1)
+    result: npt.NDArray[np.bool_] = finite & (n1[..., 0] > 1e-8) & (n2 > 1e-8)
+    return result
+
+
+def _warm_close_arms(solver: Any, rows: int, serve: Any) -> None:
+    """Compiles the trajectory solve's close-arms program at init when `solver.warmup()` did not."""
+    if (
+        hasattr(solver, "_hands_apart")
+        or serve is None
+        or serve.solve != "traj"
+        or serve.interarm_weight <= 0
+        or getattr(solver, "side_base", None) is None
+        or len(solver.sides) != 2
+    ):
+        return
+    rest, base = np.asarray(solver.side_rest), np.asarray(solver.side_base)
+    pose = (
+        np.asarray(solver.fk(rest))
+        if len(getattr(solver, "_groups", ())) == 1
+        else np.stack([solver.fk(rest[i], side) for i, side in enumerate(solver.sides)])
+    )
+    norm = float(np.linalg.norm(base[1] - base[0]))
+    toward = (base[1] - base[0]) / norm if norm > 1e-9 else np.array([0.0, 1.0, 0.0])
+    mid = (pose[:, :3, 3] + base).mean(axis=0)
+    targets = np.broadcast_to(pose[:, None], (2, rows, 4, 4)).copy()
+    for i, offset in enumerate((-0.125, 0.125)):
+        targets[i, :, :3, 3] = mid + offset * toward - base[i]
+    solver.solve_traj(targets, rest, rest, np.inf, serve)
