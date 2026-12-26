@@ -174,13 +174,38 @@ def test_async_requests_early_when_the_rows_left_cannot_cover_the_round_trip() -
 
 
 def test_the_switch_is_the_threshold_on_the_median_round_trip() -> None:
-    """A median over 700 ms is sync, 700 ms or less is async, decided again on every reply."""
+    """A median over 700 ms enters sync; returning to async requires recovering below the hysteresis band."""
     pacer = pacing.Pacer()
     pacer.record(0.901)
     assert pacer.mode == pacing.SYNC
     pacer.record(0.6)
     pacer.record(0.7)
-    assert pacer.mode == pacing.ASYNC, "median of 0.6, 0.7, 0.701 is 0.7"
+    assert pacer.mode == pacing.SYNC, "median 0.7 s stays in sync inside the 150 ms hysteresis deadband"
+    pacer.record(0.5)
+    pacer.record(0.55)
+    assert pacer.mode == pacing.SYNC, "median of (0.901, 0.6, 0.7, 0.5, 0.55) is 0.6 s > 0.55 s"
+    pacer.record(0.5)
+    assert pacer.mode == pacing.ASYNC, "median of (0.6, 0.7, 0.5, 0.55, 0.5) is 0.55 s <= 0.55 s"
+
+
+def test_hysteresis_prevents_flapping_around_sync_threshold() -> None:
+    """RTT hovering around `sync_above_ms` (680-720 ms) stays stably in sync instead of flapping every few calls."""
+    flappy = pacing.Pacer(execution_horizon=16, action_hz=20.0, sync_above_ms=700.0, sync_hysteresis_ms=0.0)
+    stable = pacing.Pacer(execution_horizon=16, action_hz=20.0, sync_above_ms=700.0)
+    flappy_switches = 0
+    stable_switches = 0
+    for ms in (720, 680, 720, 680, 680, 720, 720, 680, 680, 680):
+        prev_f, prev_s = flappy.mode, stable.mode
+        flappy.record(ms / 1e3)
+        stable.record(ms / 1e3)
+        flappy_switches += int(flappy.mode != prev_f)
+        stable_switches += int(stable.mode != prev_s)
+    assert flappy_switches >= 3
+    assert stable_switches == 1
+    assert stable.mode == pacing.SYNC
+    for _ in range(3):
+        stable.record(0.45)
+    assert stable.mode == pacing.ASYNC
 
 
 def test_one_slow_reply_does_not_switch_to_sync_but_most_do() -> None:
@@ -249,3 +274,41 @@ def test_new_session_setup_overhead_does_not_flip_pacing_to_sync(
         server.handler = with_timing(gateway_ms=12, serve_infer_ms=10)
         client.get_action(observation)
         assert client.mode == "sync"
+
+
+def test_async_waits_past_seam_ramp_when_runway_remains() -> None:
+    """When `lead_rows >= execution_horizon` (short horizon under elevated RTT), async waits at least
+    MIN_ASYNC_EXECUTED rows before refilling so consecutive seam ramps never overlap, while still refilling
+    immediately if the remaining runway would otherwise run dry."""
+    pacer = pacing.Pacer(execution_horizon=16, action_hz=20.0, sync_above_ms=900.0)
+    pacer.record(0.83)  # 17 lead rows > eh=16, still within 900 ms
+    assert pacer.mode == pacing.ASYNC
+    # Remaining 31 rows = 1.55 s > 0.83 + 0.25 s runway: hold off until MIN_ASYNC_EXECUTED rows have run.
+    assert not pacer.refill_due(executed=0, remaining=31)
+    assert not pacer.refill_due(executed=pacing.MIN_ASYNC_EXECUTED - 1, remaining=31 - (pacing.MIN_ASYNC_EXECUTED - 1))
+    assert pacer.refill_due(executed=pacing.MIN_ASYNC_EXECUTED, remaining=31 - pacing.MIN_ASYNC_EXECUTED)
+    # Runway rule still overrides when remaining buffer would drain before reply lands.
+    assert pacer.refill_due(executed=0, remaining=20)
+
+
+def test_sync_threshold_caps_at_half_action_horizon_for_30_hz_with_hysteresis() -> None:
+    """At 30 Hz, 900 ms is 27 rows > 24 (half of a 48-row chunk), where async drains every other chunk; capping the
+    effective threshold to (ACTION_HORIZON/2 - margin)/action_hz enters sync at 667 ms and applies hysteresis below
+    that capped threshold (exiting at 517 ms), while leaving 20 Hz intact."""
+    pacer_20 = pacing.Pacer(execution_horizon=30, action_hz=20.0, sync_above_ms=900.0)
+    assert pacer_20.effective_sync_above_ms == pytest.approx(900.0)
+
+    pacer_30 = pacing.Pacer(execution_horizon=20, action_hz=30.0, sync_above_ms=900.0)
+    assert pacer_30.effective_sync_above_ms == pytest.approx(20.0 / 30.0 * 1e3)
+    pacer_30.record(0.60)
+    assert pacer_30.mode == pacing.ASYNC
+    for _ in range(pacing.RTT_WINDOW):
+        pacer_30.record(0.83)
+    assert pacer_30.mode == pacing.SYNC
+    # Hysteresis exit is relative to effective_sync_above_ms (666.7 - 150 = 516.7 ms), NOT raw 900 - 150 = 750 ms.
+    for _ in range(pacing.RTT_WINDOW):
+        pacer_30.record(0.60)
+    assert pacer_30.mode == pacing.SYNC
+    for _ in range(pacing.RTT_WINDOW):
+        pacer_30.record(0.50)
+    assert pacer_30.mode == pacing.ASYNC
